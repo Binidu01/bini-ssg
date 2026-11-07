@@ -1,6 +1,6 @@
 {
   "name": "bini-ssg",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "True SSG for Bini.js with zero code changes - auto-discovers dynamic routes and pre-renders them to static HTML during vite build",
   "type": "module",
   "sideEffects": false,

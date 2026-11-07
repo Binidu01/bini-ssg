@@ -1,5 +1,3 @@
-<div align="center">
-
 # bini-ssg
 
 [![npm version](https://img.shields.io/npm/v/bini-ssg?color=00CFFF&labelColor=0a0a0a&style=flat-square)](https://www.npmjs.com/package/bini-ssg)
@@ -8,11 +6,9 @@
 [![react](https://img.shields.io/badge/react-18%2B-61dafb?labelColor=0a0a0a&style=flat-square)](https://react.dev)
 [![typescript](https://img.shields.io/badge/typescript-ready-3178c6?labelColor=0a0a0a&style=flat-square)](https://www.typescriptlang.org)
 
-**Static site generation for Bini.js: pre-renders your routes to HTML after a client build and an SSR build.**
+**Static site generation for Bini.js: pre-renders your routes to HTML as part of a single `vite build`.**
 
-Route discovery, link crawling, head and CSS injection, shell fallbacks, a `404.html`, and minification in a single Vite plugin.
-
-</div>
+A single Vite plugin that discovers routes through [`bini-router`](https://www.npmjs.com/package/bini-router), expands `staticParams`, crawls internal links, injects head tags and route CSS, writes shell pages as fallbacks, writes a `404.html`, and minifies the output.
 
 ---
 
@@ -23,7 +19,7 @@ Route discovery, link crawling, head and CSS injection, shell fallbacks, a `404.
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Quick start](#quick-start)
-- [Implementing `render()`](#implementing-render)
+- [The SSR module contract](#the-ssr-module-contract)
 - [Client entry and hydration](#client-entry-and-hydration)
 - [Route discovery and crawling](#route-discovery-and-crawling)
 - [Metadata and head injection](#metadata-and-head-injection)
@@ -41,60 +37,61 @@ Route discovery, link crawling, head and CSS injection, shell fallbacks, a `404.
 
 ## Features
 
-- **Build-only plugin.** Registered with `apply: 'build'`; it never touches `vite dev`.
-- **Automatic route discovery.** Static routes come from `bini-router`'s `generateRouteManifest()`.
-- **Link crawling.** Internal `<a href>` links in rendered HTML are followed, so dynamic URLs such as `/blog/hello-world` are fully pre-rendered whenever a rendered page links to them. Links are extracted with `node-html-parser`.
-- **Shell fallback for dynamic patterns.** A dynamic pattern (`/blog/:slug`, `/docs/*`) that no rendered URL matched gets a client-rendered shell page at its parent path, when that parent was not already rendered.
-- **Vite-built SSR bundle.** `render()` runs from a real Vite SSR build of your entry, so CSS, asset, and `import.meta.env` handling is the same as in your client build. No `tsx` and no loader hooks.
-- **Per-route head injection.** Title, description, robots, author, keywords, theme color, canonical and manifest links, icons, Open Graph, Twitter tags, and `document.head` content come from `bini-router`'s route manifest.
-- **Head hoisting.** `<title>`, `<meta>`, `<link>`, and JSON-LD `<script>` tags found in the HTML your `render()` returns are moved into `<head>`, replacing matching tags, so per-URL titles and tags work.
-- **`document` attributes.** `document.html` and `document.body` attributes are applied to the `<html>` and `<body>` elements.
-- **Route-scoped CSS.** CSS imported by a route's page and layouts is resolved to its hashed build output and linked on that route's page.
-- **Real asset tags preserved.** Pages are built from Vite's own `dist/index.html`, so hashed CSS and JS tags stay intact.
-- **`prerender = false`.** Routes that export `prerender = false` are skipped.
-- **Hydration-safe minification.** Pages are minified with `html-minifier-terser` using a conservative configuration (comments are kept so React's markers survive).
-- **Fail-fast rendering.** If `render()` throws for a route, the failure is reported, no page is written for that route, and the build fails once all routes have been processed. (The standard Bini.js entry only throws when `import.meta.env.DEV` is true; see [Error handling in this entry](#implementing-render).)
-- **Zero configuration.** `biniSSG()` takes no options.
-
-> `bini-ssg` does **not** supply a `render()` implementation. You export one from `src/main.*`; see [Implementing `render()`](#implementing-render).
+- **One command.** `vite build` builds the client, builds the server bundle, and pre-renders.
+- **Build-only plugin.** Registered with `apply: 'build'`.
+- **Server bundle as a Vite environment.** The plugin adds an `ssr` environment whose entry is `virtual:bini-ssr-entry`, supplied by `bini-router`. Your `src/main.*` does not need to export `render()`.
+- **Route discovery.** Static routes come from `bini-router`'s `generateRouteManifest()`.
+- **`staticParams`.** Dynamic routes that export `staticParams` are expanded into concrete URLs and rendered.
+- **Link crawling.** Internal `<a href>` links in rendered HTML are followed and rendered too.
+- **Shell pages.** Routes that export `prerender = false`, client-only routes (data exports such as `loader`), and dynamic patterns that were never reached get a page with an empty `#root` and a `window.__BINI_SHELL__` marker.
+- **Per-route head injection.** Title, description, robots, author, keywords, theme color, canonical and manifest links, icons, Open Graph, Twitter tags, and `document` attributes and head nodes come from the route's manifest entry.
+- **Head hoisting.** `<title>`, `<meta>`, `<link>`, and JSON-LD `<script>` tags in the rendered HTML are moved into `<head>`.
+- **Route-scoped CSS.** CSS sources reported for a route are mapped to their hashed build output and linked.
+- **Minification.** Pages are minified with `html-minifier-terser` using a fixed, conservative configuration.
+- **Fail-fast rendering.** A route whose render fails writes no page, and the build throws after all routes have been processed.
+- **Self-cleaning output.** `dist/.bini` is deleted after a pre-render with no failures.
+- **No options.** `biniSSG()` takes no arguments.
 
 ---
 
 ## How it works
 
-Pre-rendering needs two Vite builds, run in this order:
+`bini-ssg` hooks into Vite's multi-environment build. A plain `vite build` runs these stages:
 
-```bash
-vite build                      # 1. client build
-vite build --ssr src/main.tsx   # 2. SSR build, then pre-rendering runs
-```
+**1. Client build.** Vite writes `dist/index.html` and your assets. In `generateBundle` (client environment only) the plugin records, for every chunk that imports CSS, each module id in that chunk together with the chunk's imported CSS files, and emits the result as `dist/.bini/css-map.json`.
 
-**Client build.** Vite writes `dist/index.html` and your assets. In `generateBundle` the plugin also records which hashed CSS files each source module ended up importing and emits that map as `dist/.bini/css-map.json`.
+**2. SSR build.** The `ssr` environment (`consumer: 'server'`) uses `virtual:bini-ssr-entry` as its only input. It is built with `ssr: true`, `minify: false`, `emptyOutDir: false`, `copyPublicDir: false`, and `ssrEmitAssets: false`, as ES modules. Output goes to `dist/.bini/server` as `main.js` plus `chunks/[name]-[hash].js`.
 
-**SSR build.** The plugin redirects the SSR output to `dist/.bini/server` (without emptying `dist`, copying `public/`, or emitting assets) and names output files `[name].js`. The pre-render step loads `dist/.bini/server/main.js`, so **your SSR entry file must be named `main`** (for example `src/main.tsx`). When the SSR build closes without errors, the plugin runs the pre-render step:
+**3. Pre-render.** After the environments have been built, `prerender()` runs:
 
 1. Reads `dist/index.html` as the template. It must contain an element with `id="root"`.
-2. Loads `bini-router` and calls `generateRouteManifest('src/app')`.
-3. Imports the SSR bundle (`dist/.bini/server/main.js`) and checks that it exports `render()`.
-4. **Seeds** the queue with every static route (except those with `prerender = false`), plus `/`.
-5. **Renders and crawls.** For each queued route (one at a time, first in first out) it calls `render(route)`, merges the HTML into the template, applies that route's metadata and CSS, hoists head tags from the rendered HTML, minifies, and writes `<route>/index.html`. Internal links found in the rendered HTML are queued. If `render()` fails, the route is recorded as failed and no page is written.
-6. **Shell fallback.** Writes shell pages for dynamic patterns that no rendered URL matched.
-7. **404.** Writes `dist/404.html`.
-8. **Report.** Prints the list of written pages. If any route failed, it prints the failures and throws.
+2. Imports `bini-router`, requires that it exports `getShellRoutes`, and calls `generateRouteManifest('src/app')`.
+3. Loads `dist/.bini/css-map.json`. A warning is printed if it cannot be read.
+4. Imports `dist/.bini/server/main.js` and checks that it exports `render()`.
+5. Builds the seed list (see [Route discovery and crawling](#route-discovery-and-crawling)).
+6. Processes the queue one route at a time, first in first out. Each route is either written as a shell page or rendered with `render(route)`, merged into the template, given its metadata and CSS, minified, and written to `<route>/index.html`. Internal links found in rendered HTML are queued.
+7. Warns about dynamic patterns that were never matched, then writes shell pages for the shell routes reported by `getShellRoutes` that were not already covered.
+8. Writes `dist/404.html`.
+9. If any route failed, prints the failures and throws. Otherwise deletes `dist/.bini`. Then prints every written file with its size and gzip size.
 
-`dist/.bini` (the SSR bundle and `css-map.json`) is **not** deleted afterwards; see [Output layout](#output-layout).
-
-The result is static, crawlable, metadata-complete HTML for every reachable route, while the app still ships as a normal client-side React bundle.
-
-Wire both builds into one script:
+Your build script is just:
 
 ```json
 {
   "scripts": {
-    "build": "vite build && vite build --ssr src/main.tsx"
+    "build": "vite build"
   }
 }
 ```
+
+### How the build is orchestrated
+
+When the project has no `builder.buildApp`, the plugin installs `bini-router`'s `createBiniBuildApp()`. It then wraps `builder.buildApp` and calls `prerender()` after it finishes.
+
+- **Default (no `buildApp`, or `bini-router`'s own).** The wrapper builds `client`, then `api` (only if it has an input, which is the case when `src/app/api` exists), then `ssr` (only if it has an input), then any other environment that has an input, and then pre-renders.
+- **Custom `builder.buildApp`.** Your function runs as written and pre-rendering runs after it returns. It must build the `client` and `ssr` environments; otherwise `dist/index.html` or the SSR bundle is missing and pre-rendering throws. If the project has API routes, it must also build the `api` environment, or `dist/api` is not produced.
+
+The router basename passed to `prerender()` comes from `bini-router`'s `deriveBase(config.base || '/', 'build').routerBasename`, or `/` when `deriveBase` is not exported or throws. `bini-router` derives the basename from Vite's `base`; relative bases (`./`, `.`, or empty) resolve to `/`, and an absolute URL base uses its pathname.
 
 ---
 
@@ -102,14 +99,12 @@ Wire both builds into one script:
 
 | Dependency | Notes |
 | --- | --- |
-| Node.js | Whatever your Vite 8 release requires |
-| Vite | `^8.0.0` (peer dependency) |
-| `bini-router` | **Required.** It must export `generateRouteManifest`, `getMetadataForRoute`, and `getCssForRoute`, and record the `prerender` export in manifest entries. There is no fallback route scanner |
-| SSR entry | A file named `main` (for example `src/main.tsx`) that exports `render()` |
-| `react`, `react-dom` | 18 or later. The standard entry uses `renderToPipeableStream` |
-| `react-router-dom` | Not used by `bini-ssg` itself. The standard entry imports `StaticRouter` from `react-router-dom`, which matches v7 |
+| Vite 8 or later | `bini-router` requires Vite 8+. The plugin uses the environment API and `rolldownOptions` |
+| `bini-router` | **Required.** Imported at build time. Used exports: `generateRouteManifest`, `getShellRoutes` (required), `getMetadataForRoute`, `getCssForRoute`, `matchRoute`, `createBiniBuildApp`, and `deriveBase` (optional). It provides `virtual:bini-ssr-entry`. There is no fallback route scanner |
+| `react` (18+), `react-dom`, `react-router-dom` | Required by `bini-router`; the generated app uses `createBrowserRouter`, route `lazy`, and `StaticRouter` from `react-router-dom` |
+| `index.html` | Must contain an element with `id="root"` |
 
-`node-html-parser` and `html-minifier-terser` are regular dependencies and install automatically.
+`bini-ssg` also imports `node-html-parser` and `html-minifier-terser` at build time.
 
 ---
 
@@ -125,69 +120,88 @@ npm install --save-dev bini-ssg
 
 ## Quick start
 
-**1. Register the plugin**
+### 1. Register the plugin
 
 ```ts
 // vite.config.ts
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { biniroute } from 'bini-router'
-import { biniEnv } from 'bini-env'
 import { biniSSG } from 'bini-ssg'
 
 export default defineConfig({
   plugins: [
     react(),
-    biniEnv(),
     biniroute(),
     biniSSG(),
   ],
 })
 ```
 
-**2. Export `render()` from your entry.** See the next section.
+`biniroute()` returns an array of plugins; pass it to `plugins` as-is. List `biniSSG()` after it.
 
-**3. Build**
+### 2. Build
 
 ```bash
-vite build && vite build --ssr src/main.tsx
+vite build
 ```
 
-Pre-rendered HTML is written into `dist/`, next to the rest of your build output. Use `vite preview` to inspect it.
-
-Example output:
+Pre-rendered HTML is written into `dist/`, next to the rest of your build output. When pre-rendering finishes, the plugin prints each written file with its raw and gzip size (in kB, two decimals):
 
 ```text
-STEP Pre-rendering routes
-  ok    /             → dist/index.html
-  ok    /about        → dist/about/index.html
-  ok    /blog         → dist/blog/index.html
-  ok    /blog/hello   → dist/blog/hello/index.html
-  ok    404.html      → dist/404.html
+vite v<version> pre-rendering routes for production...
+computing gzip size...
+dist/404.html            <size> │ gzip: <size>
+dist/about/index.html    <size> │ gzip: <size>
+dist/index.html          <size> │ gzip: <size>
 
-SUCCESS Pre-rendered 5 routes
-  Completed in 1.84s
-
-INFO Output directory: /path/to/project/dist
+✓ built in <elapsed>ms
 ```
+
+Rows are sorted by route label.
 
 ---
 
-## Implementing `render()`
+## The SSR module contract
 
-The SSR bundle must export:
+`bini-ssg` sets the `ssr` environment's input to `virtual:bini-ssr-entry`, which `bini-router` provides. The built bundle (`dist/.bini/server/main.js`) is imported in Node and must export:
 
-```ts
-export function render(url: string): Promise<string> | string
+| Export | Required | Used for |
+| --- | --- | --- |
+| `render(url: string, options?: { timeoutMs?: number }): Promise<string> \| string` | Yes | Returns the HTML placed inside `#root` |
+| `__staticParams` | Only when a dynamic route has `staticParams` | A table of `routePattern → () => Promise<unknown>` |
+| `__prerenderOptOut` | No | A table of `routePattern → boolean`. A pattern mapped to `true` is opted out of pre-rendering |
+
+`bini-ssg` calls `render(route)` with only the URL, so the entry's default timeout applies. (The `bini-router` dev server renders through the same entry and times out after 15 seconds.) A result that is not a string, or is an empty or whitespace-only string, counts as a failure for that route.
+
+Things to keep in mind:
+
+- The bundle is imported once and `render()` is called for every route on the same loaded module. Module-scope state (stores, caches) is shared between routes, so keep the output a pure function of `url`.
+- The entry is built in; there is no option to replace it.
+- Your app code is imported in Node, so guard anything that touches `window` or `document` at module scope.
+
+---
+
+## Client entry and hydration
+
+`bini-ssg` writes two kinds of pages, and the client entry must treat them differently:
+
+| Page type | `#root` contents | Client should |
+| --- | --- | --- |
+| Pre-rendered (rendered routes, crawled URLs, `staticParams` URLs, and `404.html` when its page rendered) | The HTML returned by `render()` | `hydrateRoot(...)` |
+| Shell (opted-out routes, client-only routes, fallback shells, and `404.html` when the not-found probe render fails) | Empty | `createRoot(...).render(...)` |
+
+Shell pages get this marker appended to `<head>` (only when the document has a `<head>`):
+
+```html
+<script>window.__BINI_SHELL__=true;</script>
 ```
 
-- `url` is the route being pre-rendered (`/`, `/about`, `/blog/hello-world`).
-- It must return (or resolve to) a non-empty HTML string, which becomes the contents of `<div id="root">`. A throw, a non-string result, or an empty string counts as a failure for that route.
+It is a plain inline script, not part of your `type="module"` entry. `bini-ssg` only sets the flag; your entry decides what to do with it. An entry that always called `hydrateRoot` would try to hydrate an empty `#root` on a shell page.
 
-The standard Bini.js entry gets its app, routes, and helpers from the `virtual:bini-app` module. This is the complete `src/main.tsx` used in Bini.js projects:
+An example `src/main.tsx`:
 
 ```tsx
-// src/main.tsx
 import React from 'react'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import App, {
@@ -198,13 +212,16 @@ import App, {
   reportBiniError,
 } from 'virtual:bini-app'
 
-class LastResortBoundary extends React.Component {
-  constructor(props) {
+class LastResortBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
     super(props)
     this.state = { error: null }
   }
 
-  static getDerivedStateFromError(error) {
+  static getDerivedStateFromError(error: Error) {
     return { error }
   }
 
@@ -269,18 +286,16 @@ class LastResortBoundary extends React.Component {
   }
 }
 
-function Root({ children }) {
+function Root({ children }: { children: React.ReactNode }) {
   return <LastResortBoundary>{children}</LastResortBoundary>
 }
-
-// ─── Client ──────────────────────────────────────────────────────────────
 
 if (typeof window !== 'undefined') {
   const ssrFallbackRoot = document.querySelector('[data-bini-ssr-fallback]')
   const rootElement = ssrFallbackRoot ? null : document.getElementById('root')
 
   if (rootElement) {
-    const isShell = window.__BINI_SHELL__ === true
+    const isShell = (window as unknown as { __BINI_SHELL__?: boolean }).__BINI_SHELL__ === true
     const bootShell = rootElement.querySelector('[data-bini-boot]') !== null
     const tree = (
       <Root>
@@ -292,8 +307,8 @@ if (typeof window !== 'undefined') {
 
     const ready = Promise.race([
       preloadRoute(location.pathname).then(() => routerReady()),
-      new Promise((resolve) => setTimeout(resolve, 10_000)),
-    ]).catch((err) => {
+      new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+    ]).catch((err: unknown) => {
       reportBiniError(err, '', 'uncaught')
     })
 
@@ -312,160 +327,16 @@ if (typeof window !== 'undefined') {
 }
 
 export { App }
-
-// ─── SSR (called by bini-ssg) ────────────────────────────────────────────
-
-function escapeHtml(value) {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
-
-export async function render(url) {
-  const ReactDOMServer = await import('react-dom/server')
-  const { createElement } = await import('react')
-  const { StaticRouter } = await import('react-router-dom')
-  const {
-    AppRoutes,
-    basename: rawBasename,
-    preloadRoute: preload,
-    resetNavState: reset,
-  } = await import('virtual:bini-app')
-  const { Writable } = await import('stream')
-
-  if (typeof reset === 'function') reset()
-
-  const basename = rawBasename
-
-  const normalizedBase = basename === '/' ? '' : basename.replace(/\/$/, '')
-
-  const routePath = url.startsWith('/') ? url : `/${url}`
-
-  const fullUrl =
-    normalizedBase && !routePath.startsWith(normalizedBase)
-      ? `${normalizedBase}${routePath}`
-      : routePath
-
-  try {
-    await preload(routePath)
-  } catch {
-    /* render anyway */
-  }
-
-  const fallbackPage = (error) => {
-    const message = error instanceof Error ? error.message : String(error)
-    return (
-      `<!doctype html><html><head><meta charset="utf-8"><title>Server render error</title></head>` +
-      `<body>` +
-      `<div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2rem;font-family:system-ui,sans-serif;text-align:center">` +
-      `<h1 style="font-size:1.5rem;margin:0 0 1rem">Server render error</h1>` +
-      `<pre style="max-width:48rem;font-size:0.75rem;padding:0.75rem;border:1px solid #ddd;border-radius:0.5rem;background:#f9f9f9;overflow:auto;text-align:left">${escapeHtml(message)}</pre>` +
-      `</div>` +
-      `</body></html>`
-    )
-  }
-
-  return new Promise((resolve, reject) => {
-    let html = ''
-    const writable = new Writable({
-      write(chunk, _enc, callback) {
-        html += chunk.toString()
-        callback()
-      },
-    })
-
-    let settled = false
-    const finish = (value) => {
-      if (settled) return
-      settled = true
-      resolve(value)
-    }
-
-    const { pipe } = ReactDOMServer.renderToPipeableStream(
-      createElement(StaticRouter, { location: fullUrl, basename }, createElement(AppRoutes)),
-      {
-        onAllReady() {
-          writable.on('finish', () => finish(html))
-          writable.on('error', (err) => {
-            if (import.meta.env.DEV) {
-              if (settled) return
-              settled = true
-              reject(err)
-              return
-            }
-            finish(fallbackPage(err))
-          })
-          pipe(writable)
-        },
-        onShellError(err) {
-          if (import.meta.env.DEV) {
-            if (settled) return
-            settled = true
-            reject(err)
-            return
-          }
-          finish(fallbackPage(err))
-        },
-        onError(_err) {},
-      }
-    )
-  })
-}
-
-export async function renderLoading() {
-  const app = await import('virtual:bini-app')
-  if (typeof app.loadRootLoading !== 'function') return null
-  const { renderToStaticMarkup } = await import('react-dom/server')
-  const mod = await app.loadRootLoading()
-  return renderToStaticMarkup(React.createElement(mod.default))
-}
 ```
 
-How the server side works:
+This entry:
 
-- `render()` resets the navigation state, preloads the route's lazy modules (a failed preload is ignored), then renders `AppRoutes` inside a `StaticRouter` at the requested location, with the `basename` prefixed when needed.
-- `onAllReady` waits for every Suspense boundary, so lazy pages are fully rendered into the HTML before the stream is collected.
-- `bini-ssg` only calls `render()`. Other exports such as `renderLoading()` (which renders the root loading component to static markup, or returns `null` when there is none) are ignored by the plugin.
-
-**Error handling in this entry.** When `import.meta.env.DEV` is true, a shell error or a stream error rejects, so `bini-ssg` sees a thrown error. In a normal production SSR build (`vite build --ssr`), those errors are caught and `render()` instead resolves with a full "Server render error" HTML document, and `onError` is a no-op, so errors inside Suspense boundaries are swallowed. `bini-ssg` cannot tell this from a successful render: no failure is reported, the fallback markup is placed in `#root`, and its `<title>Server render error</title>` is [hoisted](#head-tags-from-rendered-html-hoisting) into `<head>`. If you want a broken route to fail the build, make the two production branches reject instead of calling `finish(fallbackPage(err))`.
-
-Other notes:
-
-- The entry runs in the browser (the mount code) and in Node (`render()`), so guard anything that touches `window` or `document` at module scope.
-- `render()` runs for every route in the **same loaded module**. Module-scope state (stores, caches) is shared between routes, which is why the entry calls `resetNavState()` first. Keep the output a pure function of `url`.
-- Any entry works as long as it is named `main` and exports `render(url)`. For example, an entry built on React Router's `createStaticHandler` is also valid; loader redirects and 5xx loader errors should throw so the route is reported as failed.
-
----
-
-## Client entry and hydration
-
-`bini-ssg` writes two kinds of pages, and the client entry must treat them differently:
-
-| Page type | `#root` contents | Client should |
-| --- | --- | --- |
-| Pre-rendered (static routes, crawled URLs, and `404.html` when its page rendered) | Server-rendered HTML | `hydrateRoot(...)` |
-| Shell (dynamic-pattern fallbacks, and `404.html` when the not-found probe render fails) | Empty | `createRoot(...).render(...)` |
-
-Shell pages get this marker appended to `<head>`:
-
-```html
-<script>window.__BINI_SHELL__=true;</script>
-```
-
-It is a plain inline script, not part of your `type="module"` entry, so it runs before the entry and the flag is set when the entry checks it. An entry that only looked at server HTML would otherwise try to hydrate an empty `#root` and throw a hydration mismatch (error #418).
-
-`bini-ssg` only sets the flag. Your entry decides what to do with it. The standard Bini.js entry:
-
+- does nothing outside the browser, and does not mount at all when a `[data-bini-ssr-fallback]` element is present;
 - mounts with `createRoot` when `window.__BINI_SHELL__ === true`, when `#root` contains a `[data-bini-boot]` element, or when `#root` has no child nodes, and with `hydrateRoot` otherwise;
-- does not mount at all when a `[data-bini-ssr-fallback]` element is present (the `bini-overlay` SSR error page);
-- preloads the current route's lazy modules and waits for `routerReady()` before mounting, giving up waiting after 10 seconds.
+- preloads the current route and waits for `routerReady()` before mounting; the 10-second timer only stops the wait, and mounting continues afterwards;
+- wraps the app in `LastResortBoundary`, which renders nothing in dev and a "Something went wrong" page with a retry button in production.
 
-The shell marker is only added when the template has a `<head>`.
-
-A route whose `render()` fails does not produce a shell page; it fails the build instead (see [Failure behavior](#failure-behavior)).
+A route whose render fails does not produce a shell page; it fails the build instead (see [Failure behavior](#failure-behavior)).
 
 ---
 
@@ -479,73 +350,111 @@ Routes come from `bini-router`:
 const manifest = generateRouteManifest('src/app')
 ```
 
-- **`manifest.static`** routes (no `:param` or `*` segments) seed the queue, except those exporting `prerender = false`.
-- **`/`** is always added when it is not already a seed, even if its page exports `prerender = false`.
-- **`manifest.dynamic`** routes can't be enumerated by `bini-ssg` and are handled by crawling and shell fallback.
+The queue is seeded, in this order, with duplicates removed:
+
+1. URLs expanded from `staticParams`.
+2. `/`, when it is not in `manifest.static`.
+3. Every route in `manifest.static`.
+
+Each URL is processed one at a time and handled in one of two ways:
+
+- **Shell page.** The URL's pattern is opted out (`__prerenderOptOut[pattern] === true`, set by `export const prerender = false`), or `getMetadataForRoute` reports `clientOnly` for it and the URL did not come from `staticParams`. No `render()` call is made.
+- **Rendered page.** Otherwise `render(route)` is called and its HTML is written.
+
+A route is `clientOnly` when its page or one of its layouts has data exports (`loader`, `action`, `shouldRevalidate`, `ErrorBoundary`, `HydrateFallback`, or `handle`). `bini-router` does not server-render these routes.
+
+### `staticParams`
+
+A dynamic page lists the URLs to pre-render by exporting `staticParams` (sync or async):
+
+```tsx
+// src/app/blog/[slug]/page.tsx
+export async function staticParams() {
+  return [{ slug: 'hello-world' }, { slug: 'second-post' }]
+}
+```
+
+`bini-router` records `staticParams: true` in the route's manifest entry and exposes the function through `__staticParams`; it never calls it. `bini-ssg` calls `__staticParams[pattern]()`. The result must be an array of objects; entries that are not objects are dropped silently. Each object is substituted into the route pattern:
+
+- Named segments (`:name`) take a string or number value, which is URL-encoded.
+- A trailing `*` or `**` takes the `'*'` key, either as an array of segments or as a string split on `/`. Each segment is URL-encoded and the segments are joined with `/`. For example `{ '*': ['guides', 'intro'] }` expands `/docs/*` to `/docs/guides/intro`.
+- An entry is skipped with a warning when a needed value is missing or a value (or catch-all segment) is `.`, `..`, or contains `/`, `\`, or a null byte.
+- If the function throws or does not return an array, a warning is printed and no URLs are added for that pattern.
+- A pattern opted out through `__prerenderOptOut` is skipped without a warning.
+- URLs from `staticParams` are rendered even when the route is client-only, and their links are crawled.
+
+If a dynamic route has `staticParams` but the SSR bundle has no `__staticParams` export, pre-rendering throws.
 
 ### `prerender` export
 
-A page can opt out:
+A page can opt out of pre-rendering:
 
 ```ts
 // src/app/admin/page.tsx
 export const prerender = false
 ```
 
-- `false`: the route is not seeded, links to it are not followed, and a dynamic pattern with `false` gets no shell page.
-- `'strict'` and `'fallback'`: accepted, and currently behave the same as leaving the export out.
-- Any other value is reported with a warning and treated as unset.
+`bini-router` exposes this through `__prerenderOptOut`, and only `false` is read by it. For `bini-ssg`:
+
+- The route is **not** skipped: a shell page is written for any URL that matches it, and `render()` is never called for it.
+- `staticParams` is not expanded for it.
 
 ### Link crawling
 
-Every successfully rendered page has its rendered HTML scanned for `<a href>` links. New internal links are queued and rendered with `render(link)`. There is no depth limit; each URL is rendered at most once, and pages are processed one at a time.
+Every successfully rendered page has its HTML scanned for `<a href>` links. New internal links are queued. There is no depth limit, and each URL is processed at most once. Shell pages are not scanned.
 
-Given a static `/blog` page whose HTML links to `/blog/hello-world` and `/blog/second-post`, both URLs are pre-rendered as full pages.
+Link resolution:
 
-Relative links are resolved against a `<base href>` in the rendered HTML, or against `/` when there is none (not against the current page). Query strings and hashes are stripped, `.`/`..` segments and repeated slashes are collapsed, and any trailing slash is removed.
+- Relative links are resolved against a `<base href>` in the rendered HTML, or against `/` when there is none (not against the current page).
+- The hash and then the query string are stripped, `.` and `..` segments and repeated slashes are collapsed, and any trailing slash is removed.
+- When the router basename is not `/`, only links equal to or under it are followed, and the basename is removed before the route is queued.
 
 Links are **ignored** when they are:
 
-- external (`https://…`), protocol-relative (`//…`), `mailto:`, `tel:`, or `javascript:`
-- hash-only (`#section`)
+- empty, or hash-only (`#section`)
+- `mailto:`, `tel:`, or `javascript:`
+- absolute (`scheme://…`) or protocol-relative (`//…`)
 - under `/assets/`, `/_next/`, or `/static/`
-- file references with one of these extensions: `png`, `jpg`, `jpeg`, `gif`, `svg`, `webp`, `avif`, `ico`, `css`, `js`, `mjs`, `map`, `woff`, `woff2`, `ttf`, `eot`, `mp4`, `webm`, `mp3`, `wav`, `pdf`, `xml`, `txt`, `json`
-- routes whose metadata says `prerender = false`
+- file references ending in `png`, `jpg`, `jpeg`, `gif`, `svg`, `webp`, `avif`, `ico`, `css`, `js`, `mjs`, `map`, `woff`, `woff2`, `ttf`, `eot`, `mp4`, `webm`, `mp3`, `wav`, `pdf`, `xml`, `txt`, or `json`
 
 ### Shell fallback
 
-After crawling, each dynamic pattern is checked against the URLs that were rendered. If none matches, `bini-ssg` writes a shell page at the pattern's **parent path**:
+After the queue is empty, `bini-ssg` warns about dynamic patterns that have no `staticParams` and that no processed URL matched:
 
 ```text
-/blog/:slug  →  /blog/index.html
-/docs/*      →  /docs/index.html
+<pattern> has no staticParams() and no page links to it. Only a CSR shell will be written for this route. …
 ```
 
-A shell is the built `index.html` with an empty `#root` and the `__BINI_SHELL__` marker; `render()` is not called for it. It gets the metadata and CSS of the parent route.
+It then calls `getShellRoutes(manifest)`. Each returned shell route has `routePath`, `dir`, `clientOnly`, and `catchallKind`. For each one:
 
-A shell is skipped when:
+1. If `routePath` contains `:` or `*`, a **parent path** is computed from `dir` by dropping the segments that start with `[` (an empty result means `/`). Otherwise the parent path is `routePath`.
+2. If the parent path was already processed, nothing is written.
+3. Otherwise a shell page is written to `dist/<dir>/index.html` (or `dist/<parent path>/index.html` when `dir` is empty). It is built with that route's own `routePath` for metadata and CSS and has an empty `#root` and the shell marker.
 
-- some crawled URL matched the pattern (for example `/blog/hello-world` for `/blog/:slug`)
-- the parent path was already rendered (for example `/blog` is a real page, so it is left as is). A catch-all such as `/docs/*` also counts as matched by `/docs` itself
-- the parent path itself contains a dynamic segment
-- the pattern exports `prerender = false`
+`dir` uses bracketed folder names such as `blog/[slug]`, which is the layout `vite preview` looks for. A dynamic pattern whose parent path was rendered gets no fallback shell, and neither does a pattern whose parent path is `/`, which is always processed.
 
 ### What crawling can and can't see
 
-- Crawling only sees links in the server-rendered HTML returned by `render()`. Links added after client-side data fetching are not found.
-- Any internal link is rendered, whether or not it maps to a known route. A link to an unknown URL is written as whatever your app renders for it, typically the not-found view.
-- A crawled link whose `render()` throws is a failed route and **fails the build** (with the standard entry this only happens in dev builds, see [Implementing `render()`](#implementing-render)). Fix or remove such links, or mark the target `prerender = false`.
-- To pre-render a dynamic URL, make sure some rendered page links to it, for example an index page listing every post.
+- Crawling only sees links in the HTML returned by `render()`. Links added after client-side data fetching are not found.
+- Any internal link is processed, whether or not it maps to a known route. A link to an unknown URL is written as whatever your app renders for it.
+- A crawled link whose render fails is a failed route and **fails the build**. Fix or remove such links, or opt the target out with `prerender = false`.
+- To pre-render a dynamic URL, list it in `staticParams` or make sure a rendered page links to it, for example an index page listing every post.
 
 ---
 
 ## Metadata and head injection
 
-For every page (pre-rendered, shell, and `404.html`), `bini-ssg` calls `getMetadataForRoute(manifest, route)` and merges the result into the page's `<head>`. Looking up metadata is best-effort: if `bini-router` throws, the page is written without it.
+For every page built with route information (rendered pages, shell pages, and `404.html` when it comes from a rendered `/404` route), `bini-ssg` calls `getMetadataForRoute(manifest, route)` and merges the result into the page's `<head>`. The lookup (together with the CSS lookup) is best-effort: if it throws, the page is written without metadata and route CSS.
 
-`bini-ssg` only consumes metadata. You author it with `export const metadata` in your pages and layouts, and `bini-router` merges it along the layout chain.
+`bini-ssg` only consumes metadata. You author it with `export const metadata` in layouts and pages; `bini-router` extracts it statically, merges it from the outermost layout to the page (object values one level deep, later entries win), and puts the result in the manifest entry. `bini-ssg` reads `entry.title`, `entry.meta`, and `entry.document`.
 
 ```tsx
+// src/app/layout.tsx
+export const metadata = {
+  title: { default: 'My App', template: '%s | My App' },
+  description: 'Built with bini-router',
+}
+
 // src/app/blog/page.tsx
 export const metadata = {
   title: 'Blog',
@@ -575,82 +484,106 @@ export const metadata = {
 }
 ```
 
+`bini-router` formats the page title with the nearest layout `title.template`; `bini-ssg` writes `entry.title` as the `<title>`. Values must be statically evaluable; non-static properties are skipped by `bini-router` with a `BINI_R020` warning. `.mdx` and `.md` pages do not support `metadata`.
+
 ### Keys applied
 
 | Key | Output |
 | --- | --- |
-| `title` | `<title>` (updated in place, or inserted at the start of `<head>`) |
-| `description`, `robots`, `author` (string), `keywords` (string, or array joined with `, `) | `<meta name="…">` |
+| `entry.title`, falling back to `meta.title` | `<title>`, updated in place or inserted at the start of `<head>` |
+| `description`, `robots`, `author` | `<meta name="…">` |
+| `keywords` | `<meta name="keywords">`. A string is used as is; an array is filtered to strings and joined with `,` |
 | `themeColor` | `<meta name="theme-color">` |
 | `canonical`, `manifest` | `<link rel="canonical">`, `<link rel="manifest">` |
-| `icons.icon`, `icons.shortcut`, `icons.apple` | `<link rel="icon">`, `<link rel="shortcut icon">`, `<link rel="apple-touch-icon">`. `icon` and `apple` entries also carry `type` and `sizes` when the tag is newly created |
-| `openGraph` | Only when `openGraph.title` is set: `og:title`, `og:type` (default `website`), `og:description`, `og:url`, `og:site_name` (from `siteName`), and one `og:image` per entry of `images` (strings or `{ url, width, height, alt }`) or from `image` |
-| `twitter` | Only when `twitter.title` is set: `twitter:card` (default `summary_large_image`), `twitter:title`, `twitter:description`, `twitter:creator`, and `twitter:image` from the first of `images` or `image` |
+| `icons.icon`, `icons.shortcut`, `icons.apple` | `<link rel="icon">`, `<link rel="shortcut icon">`, `<link rel="apple-touch-icon">`. `icon` and `apple` entries also get `type` and `sizes` when the tag is newly created |
+| `openGraph` | Only when `openGraph.title` is a string: `og:title`, `og:type` (default `website`), `og:description`, `og:url`, `og:site_name` (from `siteName`), and one `og:image` per entry of `images` (strings or `{ url, width, height, alt }`) or from a single `image` |
+| `twitter` | Only when `twitter.title` is a string: `twitter:card` (default `summary_large_image`), `twitter:title`, `twitter:description`, `twitter:creator`, and `twitter:image` from the first of `images` or `image` |
 
 Rules:
 
-- Existing `<meta name|property>` and `<link rel>` tags that match are updated in place. Keys with no value leave the template untouched.
-- Link tags are matched by `rel` alone, so each `rel` produces a single tag. If several `icons` entries share a `rel`, the last one wins, and an existing tag only has its `href` updated.
-- `og:image` (and its width, height, and alt) tags are always appended, not deduplicated against existing ones.
-- Other metadata keys are ignored.
-- Metadata is keyed by route **pattern**. Every crawled URL under `/blog/:slug` gets the same tags. For per-URL tags, render them from your page (see below).
+- Existing `<meta name|property>` and `<link rel>` tags that match are updated in place. Missing values leave the template untouched.
+- Link tags are matched by `rel` alone. If several `icons` entries share a `rel`, the first creates or updates the tag and the later ones update its `href`, so the last one wins. An existing tag only has its `href` updated.
+- `og:image` tags (and their width, height, and alt tags) are always appended, not deduplicated.
+- Other keys in `meta` are ignored.
+- Metadata is applied per manifest entry. For per-URL tags on crawled dynamic routes, render them from your page (see below).
 
 ### Head tags from rendered HTML (hoisting)
 
-After the metadata is applied, `bini-ssg` re-parses the HTML your `render()` returned and moves these elements into `<head>`:
+After the metadata is applied, `bini-ssg` re-parses the HTML your app rendered and moves these elements into `<head>`:
 
 - every `<title>`, `<meta>`, and `<link>`
 - every `<script type="application/ld+json">`
 
-Within the rendered HTML, a later tag replaces an earlier one with the same key. Each hoisted tag also replaces a tag in `<head>` with the same key, so a page-rendered `<title>` or `<meta name="description">` overrides the one injected from metadata. Keys are:
+Within the rendered HTML a later tag replaces an earlier one with the same key. A hoisted `<title>`, `<meta>`, or `<link>` also replaces a tag already in `<head>` with the same key, so a page-rendered `<title>` or `<meta name="description">` overrides the one injected from metadata. Hoisted JSON-LD scripts are only deduplicated against each other. Keys:
 
 | Element | Key |
 | --- | --- |
 | `<title>` | One title |
-| `<meta>` | `name`, `property`, `http-equiv`, `charset`, or `id` (first one present). A `<meta>` with none of these is never deduplicated |
+| `<meta>` | `name`, `property`, `http-equiv`, `charset`, or `id` (first one present, lowercased). A `<meta>` with none of these is never deduplicated |
 | `<link>` | `rel` plus `href`, so a rendered canonical with a different URL is added next to the injected one rather than replacing it |
 | JSON-LD `<script>` | The first 64 characters of its content |
 
-This is how per-URL titles and tags work for crawled dynamic routes. Note that the rendered HTML is re-serialized by `node-html-parser` during this step.
+The rendered HTML is re-serialized by `node-html-parser` during this step. If the template has no `<head>`, the rendered HTML is used unchanged.
 
 ### `document` export
 
-If the route (or its nearest layout) has an `export const document`, `bini-ssg` also applies:
+A layout or page can `export const document`; `bini-router` uses the nearest one (page first, then the closest layout) and does not merge them. Attribute values and children must be static. `bini-ssg` applies:
 
-- `document.html` and `document.body`: string attributes set on `<html>` and `<body>`. Existing attributes with the same name are **overwritten**, including `class`.
-- `document.head`: the node tree is serialized to HTML and inserted just before `</head>`, after any hoisted tags. Elements get escaped attributes and text; void elements (`meta`, `link`, `img`, …) have no closing tag; attributes with an empty value are written bare (`async`). A `{ t: 'raw', value }` node is inserted verbatim.
+```tsx
+export const document = {
+  html: { lang: 'en' },
+  body: { class: 'antialiased' },
+  head: (
+    <>
+      <title>My App</title>
+      <meta name="description" content="Built with bini-router" />
+      <link rel="icon" href="/favicon.ico" />
+    </>
+  ),
+}
+```
 
-The serializer is exported as `headTreeToHtml(nodes)`.
+- `document.html` and `document.body`: string-valued attributes are set on `<html>` and `<body>`. Existing attributes with the same name are overwritten, including `class`.
+- `document.head`: the node tree (as extracted by `bini-router`) is serialized to HTML and inserted before the first `</head>`, after any hoisted tags.
+
+Serialization rules (`headTreeToHtml`):
+
+- `{ t: 'text', value }` nodes are HTML-escaped.
+- `{ t: 'raw', value }` nodes are inserted verbatim, except inside a `<script>` element, where `<` is replaced with `\u003c`.
+- Element attribute values are escaped (`&`, `"`, `<`, `>`), and an attribute with an empty value is written bare (for example `async`).
+- Void elements (`area`, `base`, `br`, `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `param`, `source`, `track`, `wbr`) are written without a closing tag.
 
 ---
 
 ## Route-scoped CSS
 
-`getCssForRoute(manifest, route)` returns the CSS source paths a route imports through its page and layouts. `bini-ssg` maps each source path to the hashed file Vite emitted, using `dist/.bini/css-map.json` from the client build, and adds `<link rel="stylesheet">` tags for them.
+`getCssForRoute(manifest, route)` returns CSS source paths for a route. `bini-ssg` maps each source path to the hashed CSS files recorded in `dist/.bini/css-map.json` and adds `<link rel="stylesheet">` tags for them.
 
-- Matching tries the exact normalized path first, then a basename match (extension ignored) that must be unique. Paths are normalized to forward slashes and lowercase, so this behaves the same on Windows and POSIX.
+- The css map is built from chunks: every module id in a chunk that imports CSS is mapped to all CSS files that chunk imports.
+- Matching tries the exact path first (resolved, normalized to forward slashes and lowercase), then a basename match with the extension ignored, which is used only when exactly one map key has that basename.
 - Unresolvable paths are skipped silently.
 - Stylesheets already linked in `<head>` are not added twice.
 - Injected `href`s are root-absolute (`/assets/…`) and do not include Vite's `base`.
-- If `css-map.json` is missing, a warning is printed and no route-scoped CSS is injected.
+- If `css-map.json` cannot be read, a warning is printed and no route-scoped CSS is injected.
+- The `404.html` built from the not-found probe render gets no route-scoped CSS.
 
 ---
 
 ## HTML template and minification
 
-`bini-ssg` reads `dist/index.html`, the file the client build just produced with its hashed CSS and JS tags, and parses it with `node-html-parser`. The template must contain an element with `id="root"`; if it does not, pre-rendering throws.
+`bini-ssg` reads `dist/index.html` (the client build output with its hashed CSS and JS tags) and parses it with `node-html-parser`, keeping comments. The template must contain an element with `id="root"`.
 
-For each page, the root element's contents are replaced with the rendered HTML (its own attributes are kept), metadata and CSS are applied, head tags are hoisted, and the document is serialized back to a string.
+For each page, the contents of `#root` are replaced with the rendered HTML (its own attributes are kept), metadata and CSS are applied, head tags are hoisted, and the document is serialized.
 
 Every page is then minified with `html-minifier-terser` using this fixed configuration:
 
-- `collapseWhitespace` with `conservativeCollapse`, so whitespace collapses to a single space and never disappears entirely, which keeps text nodes intact for hydration
-- `removeComments: false`, which preserves React's `<!--$-->` markers
+- `collapseWhitespace` with `conservativeCollapse`
+- `removeComments: false`
 - `sortAttributes: false` and `sortClassName: false`
 - `removeRedundantAttributes`, `removeEmptyAttributes`, `useShortDoctype`
-- `minifyCSS` and `minifyJS` for inline `<style>` and `<script>`, with `processScripts` set to `text/javascript`, `application/javascript`, and `module`
+- `minifyCSS` and `minifyJS`, with `processScripts` set to `text/javascript`, `application/javascript`, and `module`
 
-If minification throws for a page, that page counts as a failed write and the build fails. Minification cannot be turned off.
+If minification throws for a page, that page counts as a failed write. Minification cannot be turned off.
 
 ---
 
@@ -658,10 +591,8 @@ If minification throws for a page, that page counts as a failed write and the bu
 
 `dist/404.html` is always written:
 
-- If a route `/404` was rendered, its HTML is used (and `/404` is also written to `dist/404/index.html` like any other route).
-- Otherwise `render('/__bini_not_found__')` is called and the result is used. If that throws or returns a non-string, a shell page is written instead, and this is **not** counted as a failure.
-
-`404.html` is the page for hosts that serve a static not-found file (Netlify, GitHub Pages).
+- If the route `/404` was rendered as a page, its HTML is used (and `/404` is also written to `dist/404/index.html` like any other route).
+- Otherwise `render('/__bini_not_found__')` is called and the result is used. This page is built without route metadata or route-scoped CSS. If that render throws or returns a non-string, a shell page is written instead, and this is **not** counted as a failure.
 
 ---
 
@@ -671,25 +602,25 @@ If minification throws for a page, that page counts as a failed write and the bu
 
 | Setting | Value |
 | --- | --- |
-| Routes directory | `src/app` (relative to `process.cwd()`) |
-| Output directory | `dist` (relative to `process.cwd()`) |
-| SSR entry | `main.js`, built into `dist/.bini/server` |
+| Routes directory | `src/app`, resolved from `process.cwd()` |
+| Output directory | `dist`, resolved from `process.cwd()` |
+| SSR entry | `virtual:bini-ssr-entry`, built into `dist/.bini/server/main.js` |
 | Concurrency | Sequential, one route at a time |
 | Crawl depth | Unlimited |
-| Root route | Always rendered |
+| Root route | Always processed |
 | `404.html` | Always written |
 | Minification | Always on |
 | Fail on error | Always on |
-| Cleanup of `dist/.bini` | Never; the folder is kept |
+| Cleanup of `dist/.bini` | After a pre-render with no failures |
 | Logging | Always on |
 
-The pre-render step reads and writes `dist/` under the current working directory, so keep Vite's `build.outDir` at its default and run the build from the project root.
+The plugin places the SSR bundle and `css-map.json` using Vite's `root` and `build.outDir`, but `prerender()` reads from `dist/` under the current working directory. Keep `build.outDir` at its default and run the build from the project root.
 
 ### Failure behavior
 
-- **Immediate errors:** `dist/index.html` missing, no `#root` in it, the SSR bundle missing or failing to import, no `render` export, or the bini-router manifest failing to load or scan. These throw straight away.
-- **Collected failures:** a seeded or crawled route whose `render()` throws, returns a non-string, or returns an empty string; a route with an unsafe path segment; and any page that can't be written or minified (including shell pages and `404.html`). The other routes are still processed and written. Failures are listed under `FAILED`, then the build throws. No page is written for a route whose `render()` failed. Whether `render()` throws is up to your entry: the standard Bini.js entry resolves with a "Server render error" page instead of throwing in production builds.
-- **Not failures:** a failed not-found probe render (it produces a shell `404.html`), and metadata or CSS lookups that throw (the page is written without them).
+- **Immediate errors** (thrown straight away): `dist/index.html` missing; no `#root` in it; `bini-router` missing `getShellRoutes`; `generateRouteManifest` throwing; the SSR bundle missing or failing to import; no `render` export; no `__staticParams` export when a dynamic route uses `staticParams`; and an exception from `getMetadataForRoute` when it is called while processing the queue.
+- **Collected failures:** a route whose `render()` throws, returns a non-string, or returns an empty string; a route with an unsafe path segment; and any page that cannot be built, minified, or written (including shell pages and `404.html`). The other routes are still processed. Failures are listed under `FAILED`, then the build throws. No page is written for a route whose render failed, and `dist/.bini` is kept for inspection.
+- **Not failures:** a failed not-found probe render (it produces a shell `404.html`), and metadata or CSS lookups that throw while building a page (the page is written without them).
 
 ---
 
@@ -701,21 +632,21 @@ dist/
   about/
     index.html                  ← pre-rendered static route
   blog/
-    index.html                  ← pre-rendered static route
+    index.html
     hello-world/
-      index.html                ← crawled dynamic URL
-  docs/
-    index.html                  ← shell, only when /docs/* matched no rendered URL and /docs wasn't rendered
+      index.html                ← crawled or staticParams URL
+  <dir>/
+    index.html                  ← fallback shell for a dynamic or client-only pattern
   404.html
-  assets/                       ← your normal Vite JS/CSS output, unchanged
-  .bini/
-    css-map.json                ← source-to-hashed CSS map from the client build
-    server/                     ← SSR bundle (main.js and chunks)
+  assets/                       ← your normal Vite output
+  api/index.mjs                 ← compiled API bundle, when src/app/api exists
 ```
 
-`dist/.bini` is not removed after the build. Delete it before deploying if you don't want the SSR bundle and CSS map published (for example `rm -rf dist/.bini`).
+Shell pages for routes processed through the queue (opted-out and client-only routes) are written at the route's own URL, such as `dist/admin/index.html`. Fallback shells are written at the `dir` reported by `getShellRoutes`.
 
-Route output paths are built from decoded URL segments. Segments that are `.`, `..`, or contain `\ / : * ? " < > |` or a null byte are rejected, and a route can never write outside `dist`.
+During the build, `dist/.bini/` also exists (`css-map.json` from the client build and the SSR bundle in `server/`). It is removed once pre-rendering finishes without failures, and kept if any route fails.
+
+Route output paths are built from decoded URL segments. A segment that is `.`, `..`, or contains any of `\ / : * ? " < > |` or a null byte is rejected, and a route can never resolve outside `dist`.
 
 ---
 
@@ -723,66 +654,76 @@ Route output paths are built from decoded URL segments. Segments that are `.`, `
 
 ```ts
 import { biniSSG, prerender, headTreeToHtml } from 'bini-ssg'
-import type { PrerenderResult, HeadNode } from 'bini-ssg'
+import type { PrerenderOptions, PrerenderResult, HeadNode } from 'bini-ssg'
 ```
 
 | Export | Description |
 | --- | --- |
-| `biniSSG()` (also the default export) | The Vite plugin. Takes no arguments |
-| `prerender(): Promise<PrerenderResult>` | Runs the pre-render step directly against `./dist`. Requires a finished client build and SSR build. The plugin calls this for you |
+| `biniSSG()` (also the default export) | The Vite plugin. Takes no arguments and returns an array containing one plugin |
+| `prerender(options?: PrerenderOptions): Promise<PrerenderResult>` | Runs the pre-render step against `./dist`. It requires a finished client build and SSR build. It deletes `dist/.bini` when nothing failed and throws when any route fails |
 | `headTreeToHtml(nodes: HeadNode[]): string` | Serializes a `document.head` node tree to HTML |
-| `PrerenderResult` | `{ rendered: string[]; failed: Array<{ route: string; error: string }>; elapsedMs: number }`. `rendered` includes `404.html` and entries labelled `(shell)` |
+| `PrerenderOptions` | `{ base?: string }`. The router basename used when following links. Defaults to `/` |
+| `PrerenderResult` | `{ rendered: string[]; failed: Array<{ route: string; error: string }>; elapsedMs: number }`. `rendered` includes `404.html` and entries labelled `(shell)`. Because any failure throws, `failed` is empty in a returned result |
 | `HeadNode` | Re-exported from `bini-router` |
 
 ---
 
 ## Hosting notes
 
-- Static hosts serve `about/index.html` for `/about`, so pre-rendered and crawled routes work without extra configuration.
-- URLs that were never rendered (a blog slug no page links to, for example) have no file. Add a rewrite or SPA fallback for those patterns on your host, or link to them from a rendered page.
-- Use the generated `404.html` on hosts that look for a top-level 404 file.
-- Injected route CSS links are root-absolute, so deployments under a sub-path need the CSS tags checked.
-- Remove `dist/.bini` before uploading, unless you want it published.
+- Each processed route is written to `<route>/index.html`, and the not-found page to `404.html`.
+- `vite preview` serves the output: for each HTML navigation it tries `<path>/index.html`, then dynamic and catch-all shell folders (`[param]/index.html`), then `404.html` with a `404` status.
+- URLs that were never processed (a dynamic URL that is not in `staticParams` and that no rendered page links to) have no file of their own. The fallback shell, when one is written, lives under the `dir` reported by `getShellRoutes`, so a host rewrite has to target that path explicitly.
+- When the project has API routes, `bini-router` compiles them to `dist/api/index.mjs` inside the client output folder, so a static host must not publish it as an asset. `bini-deploy` handles this for supported platforms.
+- Injected route CSS links are root-absolute and do not include Vite's `base`, so deployments under a sub-path need those tags checked.
 
 ---
 
 ## Troubleshooting
 
 **`SSR bundle not found at …`**
-The SSR build hasn't run, or the entry isn't named `main`. Run `vite build --ssr src/main.tsx` after `vite build`. The loader looks for `dist/.bini/server/main.js`.
+The `ssr` environment did not build into `dist/.bini/server`. Usually a custom `builder.buildApp` that skips it (see [How the build is orchestrated](#how-the-build-is-orchestrated)), a changed `build.outDir`, or an earlier build error.
 
 **`dist/index.html not found`**
-The client build hasn't run, or it ran after the SSR build and replaced the output. Run `vite build` first.
+The client build did not write to `dist/`. Keep `build.outDir` at its default and run from the project root.
 
 **`has no element with id="root"`**
-The template needs `<div id="root"></div>`.
+The template needs an element with `id="root"`, such as `<div id="root"></div>`.
+
+**`bini-router is too old (missing getShellRoutes)`**
+Upgrade `bini-router` to a version that exports `getShellRoutes`.
+
+**`SSR bundle does not export __staticParams`**
+A dynamic route uses `staticParams`, but the SSR bundle lacks the table. The error message asks for `bini-router` 3.1.2 or later; upgrade and rebuild.
 
 **`SSR bundle does not export render()`**
-Your entry has no `render` export. See [Implementing `render()`](#implementing-render).
+The bundle at `dist/.bini/server/main.js` has no `render` export. The entry should come from `bini-router`'s `virtual:bini-ssr-entry`; check that `bini-router` is installed and registered, and that nothing else overrides the `ssr` environment's input.
 
 **`failed to load the SSR bundle`**
-An import in your entry failed in Node. Check module-scope code that touches `window`, `document`, or browser-only libraries.
+Importing the bundle in Node threw; the underlying error is included in the message. Check module-scope code that touches `window`, `document`, or browser-only libraries.
 
 **`route(s) failed to prerender`**
-Each failed route is listed with its error. For `render() failed: …`, call `render('/that-route')` from a script to reproduce it. Common causes are a custom entry that throws on a loader redirect or a 5xx loader error, or a crawled link to a URL your app can't render. A failed route writes no page.
+Each failed route is listed with its error. Common causes are a `render()` that throws, returns a non-string, or returns an empty string, and a crawled link to a URL your app can't render. A failed route writes no page, and `dist/.bini` is kept so you can inspect the SSR bundle.
 
-**A page shows "Server render error"**
-The standard Bini.js entry catches production render errors and returns a fallback page instead of throwing, so the build still succeeds. Look at the page's `<pre>` for the message, or temporarily make `render()` reject to get the full error and stack.
+**A hydration error on a shell page**
+Shell pages have an empty `#root` and set `window.__BINI_SHELL__`. Check that flag before choosing between `createRoot` and `hydrateRoot`, as in the [client entry](#client-entry-and-hydration).
 
-**Hydration error #418 on a page**
-The page is a shell (a dynamic-pattern fallback or a fallback `404.html`), but the client called `hydrateRoot`. Check `window.__BINI_SHELL__` before choosing between `createRoot` and `hydrateRoot`.
+**A route with data exports (`loader`, `action`, …) has an empty page**
+It is client-only: `bini-router` logs `BINI_R023` for it and `bini-ssg` writes a shell. List its URLs in `staticParams` if you want them rendered.
+
+**A route opted out of pre-rendering still has an `index.html`**
+That file is a shell page. Routes with `prerender = false` are written as shells rather than skipped.
 
 **A dynamic URL wasn't pre-rendered**
-No rendered page links to it, or the link only exists after client-side fetching. Link to it from a statically rendered page.
+It is not listed in `staticParams`, and no rendered page links to it (or the link only exists after client-side fetching). List it in `staticParams` or link to it from a statically rendered page.
 
 **Expected metadata or route CSS is missing**
-Metadata and CSS lookups are skipped if `bini-router` throws for that route. CSS is also skipped when `css-map.json` is missing or a source path can't be matched to a hashed file. Check `getMetadataForRoute` and `getCssForRoute` for that route directly.
+Metadata and CSS lookups are skipped if `bini-router` throws while a page is built. CSS is also skipped when `css-map.json` is unreadable or a source path can't be matched to a hashed file. The not-found probe `404.html` is built without either.
 
 **A page-rendered tag didn't replace an injected one**
 Hoisted tags replace by key (see [Head tags from rendered HTML](#head-tags-from-rendered-html-hoisting)). A `<link>` is keyed by `rel` plus `href`, and a `<meta>` with no `name`, `property`, `http-equiv`, `charset`, or `id` is never deduplicated.
 
 **`No .bini/css-map.json found`**
-The client build didn't emit the CSS map, or `dist/.bini` was deleted between the two builds.
+`dist/.bini/css-map.json` could not be read or parsed. It is emitted by the client build, so check that the client environment was built through the plugin's wrapped `buildApp` and that `build.outDir` is the default.
 
 **Output ended up in the wrong folder**
 The pre-render step is fixed to `dist/` under the current working directory. Reset `build.outDir` to the default and run from the project root.

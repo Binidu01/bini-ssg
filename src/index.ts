@@ -1,13 +1,34 @@
-import type { Plugin, ResolvedConfig, UserConfig } from 'vite'
-import type { RouteManifest, RouteManifestEntry, PrerenderMode } from 'bini-router'
+// src/index.ts
+// bini-ssg — static prerendering for bini-router projects.
+
+import type { Plugin, UserConfig } from 'vite'
+import type { RouteManifest, RouteManifestEntry } from 'bini-router'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
+import { gzipSync } from 'node:zlib'
 import { parse } from 'node-html-parser'
 import { minify as minifyHtmlTerser } from 'html-minifier-terser'
 
 export type { HeadNode } from 'bini-router'
 import type { HeadNode } from 'bini-router'
+
+
+interface ShellRoute {
+  routePath: string
+  dir: string
+  clientOnly: boolean
+  catchallKind: 'required' | 'optional' | null
+}
+
+type BiniRouterModule = typeof import('bini-router') & {
+  getShellRoutes?: (manifest: RouteManifest) => ShellRoute[]
+  deriveBase?: (
+    configBase: string,
+    command: 'serve' | 'build',
+  ) => { routerBasename: string; assetBase: string; apiPrefix: string; raw: string; runtimeBasename: boolean }
+}
 
 export interface PrerenderResult {
   rendered: string[]
@@ -15,14 +36,13 @@ export interface PrerenderResult {
   elapsedMs: number
 }
 
+type StaticParamsTable = Record<string, () => Promise<unknown>>
+type PrerenderOptOutTable = Record<string, boolean>
+
 interface SSRModule {
   render: (url: string) => Promise<string> | string
-}
-
-interface RouterApi {
-  generateRouteManifest: (appDir: string, apiDir?: string) => RouteManifest
-  getMetadataForRoute: (manifest: RouteManifest, pathname: string) => RouteManifestEntry | null
-  getCssForRoute: (manifest: RouteManifest, pathname: string) => string[] | null
+  __staticParams?: StaticParamsTable
+  __prerenderOptOut?: PrerenderOptOutTable
 }
 
 interface QueueItem {
@@ -34,15 +54,16 @@ const APP_DIR = 'src/app'
 const DEFAULT_OUT_DIR = 'dist'
 const SSR_ENTRY = 'main.js'
 
-const CONCURRENCY = 1
 const CRAWL_DEPTH = Infinity
 const FAIL_ON_ERROR = true
 const GENERATE_404 = true
-const CLEANUP_SSR = false
+const CLEANUP_SSR = true
 const MINIFY = true
 const INCLUDE_ROOT = true
 
 const PLUGIN_NAME = 'bini-ssg'
+const SSR_ENVIRONMENT = 'ssr'
+const VIRTUAL_SSR_ENTRY = 'virtual:bini-ssr-entry'
 const BINI_DIR = '.bini'
 const CSS_MAP_FILE = 'css-map.json'
 const ROOT_MARKER = '__BINI_SSG_ROOT_CONTENT__'
@@ -63,6 +84,7 @@ const colors = {
   yellow: '\x1b[33m',
   red: '\x1b[31m',
   blue: '\x1b[34m',
+  gray: '\x1b[90m',
 } as const
 
 function makeLog(quiet: boolean) {
@@ -73,6 +95,7 @@ function makeLog(quiet: boolean) {
     info: (msg: string) => out(`${colors.blue}${colors.bold}INFO${colors.reset} ${msg}`),
     success: (msg: string) => out(`${colors.green}${colors.bold}SUCCESS${colors.reset} ${msg}`),
     step: (msg: string) => out(`${colors.cyan}${colors.bold}STEP${colors.reset} ${msg}`),
+    pre: (msg: string) => out(`${colors.green}${msg}${colors.reset}`),
     detail: (msg: string) => out(`  ${colors.dim}${msg}${colors.reset}`),
     ok: (route: string, file: string, width: number) =>
       out(`  ${colors.green}ok${colors.reset}    ${route.padEnd(width)} → ${colors.dim}${file}${colors.reset}`),
@@ -107,26 +130,104 @@ function resolvePathSegments(p: string): string {
   const out: string[] = []
   for (const part of p.split('/')) {
     if (part === '' || part === '.') continue
-    if (part === '..') {
-      out.pop()
-      continue
-    }
+    if (part === '..') { out.pop(); continue }
     out.push(part)
   }
   return '/' + out.join('/')
 }
 
-function readPrerenderMode(
-  meta: RouteManifestEntry | null | undefined,
-  warn: (m: string) => void,
-): PrerenderMode | undefined {
-  const raw = (meta as { prerender?: unknown } | null | undefined)?.prerender
-  if (raw === undefined || raw === null) return undefined
-  if (raw === false) return false
-  if (raw === 'strict') return 'strict'
-  if (raw === 'fallback') return 'fallback'
-  warn(`Unknown prerender value ${JSON.stringify(raw)}; treating as 'fallback'. Use false | 'strict' | 'fallback'.`)
-  return undefined
+function formatBytes(bytes: number): string {
+  return `${(bytes / 1024).toFixed(2)} kB`
+}
+
+async function fileSizes(absPath: string): Promise<{ raw: number; gzip: number }> {
+  const buf = await fs.readFile(absPath)
+  return { raw: buf.byteLength, gzip: gzipSync(buf).byteLength }
+}
+
+let cachedViteVersion: string | null = null
+
+function getViteVersion(projectRoot: string): string {
+  if (cachedViteVersion !== null) return cachedViteVersion
+  try {
+    const req = createRequire(path.join(projectRoot, 'package.json'))
+    const pkgPath = req.resolve('vite/package.json')
+    const pkg = req(pkgPath) as { version?: string }
+    cachedViteVersion = pkg.version ?? 'unknown'
+  } catch {
+    cachedViteVersion = 'unknown'
+  }
+  return cachedViteVersion
+}
+
+async function readStaticParams(
+  ssr: SSRModule,
+  routePattern: string,
+): Promise<Record<string, unknown>[] | null> {
+  const table = ssr.__staticParams
+  const fn = table?.[routePattern]
+  if (typeof fn !== 'function') return null
+  try {
+    const result = await fn()
+    if (!Array.isArray(result)) return null
+    return result.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+  } catch {
+    return null
+  }
+}
+
+function readPrerenderOptOut(ssr: SSRModule, routePattern: string): boolean {
+  const table = ssr.__prerenderOptOut
+  return table?.[routePattern] === true
+}
+
+function findMatchedPattern(
+  manifest: RouteManifest,
+  route: string,
+  matchRoute: typeof import('bini-router').matchRoute,
+): string | null {
+  if (manifest.metadata[route]) return route
+  for (const pattern of manifest.dynamic) {
+    const entry = manifest.metadata[pattern]
+    if (!entry) continue
+    if (
+      matchRoute(pattern, route, {
+        enforceNonEmptyCatchAll: entry.catchallKind === 'required',
+        catchallParamName: entry.catchallParamName,
+      }) !== null
+    ) {
+      return pattern
+    }
+  }
+  return null
+}
+
+function substituteParams(pattern: string, params: Record<string, unknown>): string | null {
+  const isUnsafe = (v: string): boolean =>
+    v === '.' || v === '..' || v.includes('/') || v.includes('\\') || v.includes('\0')
+
+  let out = pattern
+  let missing = false
+
+  out = out.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, (_, key: string) => {
+    const raw = params[key]
+    if (typeof raw !== 'string' && typeof raw !== 'number') { missing = true; return '' }
+    const s = String(raw)
+    if (isUnsafe(s)) { missing = true; return '' }
+    return encodeURIComponent(s)
+  })
+
+  out = out.replace(/(\*\*|\*)$/, (m) => {
+    const raw = params['*']
+    let segments: string[] = []
+    if (Array.isArray(raw)) segments = raw.map(String)
+    else if (typeof raw === 'string') segments = raw.split('/')
+    else { missing = true; return '' }
+    if (segments.some(isUnsafe)) { missing = true; return '' }
+    return segments.map(encodeURIComponent).join('/')
+  })
+
+  return missing ? null : out
 }
 
 export function headTreeToHtml(nodes: HeadNode[]): string {
@@ -141,72 +242,37 @@ export function headTreeToHtml(nodes: HeadNode[]): string {
         .map(([k, v]) => (v === '' ? k : `${k}="${escapeAttr(v)}"`))
         .join(' ')
       const open = attrs ? `<${n.tag} ${attrs}>` : `<${n.tag}>`
-      out += VOID_ELEMENTS.has(n.tag.toLowerCase()) ? open : `${open}${headTreeToHtml(n.children)}</${n.tag}>`
+      const tag = n.tag.toLowerCase()
+      if (VOID_ELEMENTS.has(tag)) { out += open; continue }
+      if (tag === 'script') {
+        const inner = n.children
+          .map((c) => (c.t === 'raw' ? c.value.replace(/</g, '\\u003c') : headTreeToHtml([c])))
+          .join('')
+        out += `${open}${inner}</${n.tag}>`
+        continue
+      }
+      out += `${open}${headTreeToHtml(n.children)}</${n.tag}>`
     }
   }
   return out
 }
 
-function routeMatchesPattern(route: string, pattern: string): boolean {
-  const routeParts = route.split('/').filter(Boolean)
-  const patternParts = pattern.split('/').filter(Boolean)
-  if (patternParts.length === 0) return routeParts.length === 0
-
-  const last = patternParts[patternParts.length - 1]
-  const catchAll = last === '*' || last === '**' || last.startsWith('[...')
-  if (catchAll) {
-    if (routeParts.length < patternParts.length - 1) return false
-  } else if (patternParts.length !== routeParts.length) {
-    return false
-  }
-
-  const limit = catchAll ? patternParts.length - 1 : patternParts.length
-  for (let i = 0; i < limit; i++) {
-    const p = patternParts[i]
-    if (p.startsWith(':') || p.startsWith('[')) continue
-    if (p !== routeParts[i]) return false
-  }
-  return true
-}
-
-function shellBaseForPattern(pattern: string): string | null {
-  const parts = pattern.split('/').filter(Boolean)
-  if (parts.length === 0) return null
-
-  const last = parts[parts.length - 1]
-  const isCatchAll = last === '*' || last === '**' || last.startsWith('[...')
-  const isDynamic = last.startsWith(':') || last.startsWith('[')
-
-  if (!isCatchAll && !isDynamic) return null
-
-  const parent = parts.slice(0, -1)
-  return parent.length === 0 ? '/' : '/' + parent.join('/')
-}
-
 function routeToOutputPath(outDir: string, route: string): string {
   if (route === '/') return path.join(outDir, 'index.html')
-
   const segments = route
     .split('/')
     .filter(Boolean)
     .map((segment) => {
       let decoded = segment
-      try {
-        decoded = decodeURIComponent(segment)
-      } catch {
-        // keep the raw segment
-      }
+      try { decoded = decodeURIComponent(segment) } catch { /* keep raw */ }
       if (decoded === '.' || decoded === '..' || /[\\/\0:*?"<>|]/.test(decoded)) {
         throw new Error(`unsafe route segment "${segment}"`)
       }
       return decoded
     })
-
   const target = path.join(outDir, ...segments, 'index.html')
   const rel = path.relative(outDir, target)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`route escapes the output directory: ${route}`)
-  }
+  if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`route escapes the output directory: ${route}`)
   return target
 }
 
@@ -232,7 +298,6 @@ function buildCssIndex(raw: Record<string, string[]>): CssIndex {
 function resolveHashedCss(index: CssIndex, sourcePath: string): string[] {
   const direct = index.exact.get(normPath(path.resolve(sourcePath)))
   if (direct) return direct
-
   const candidates = index.byBase.get(normPath(path.basename(sourcePath, path.extname(sourcePath))))
   return candidates && candidates.length === 1 ? candidates[0] : []
 }
@@ -241,9 +306,7 @@ async function loadCssIndex(outDir: string): Promise<CssIndex | null> {
   try {
     const raw = await fs.readFile(path.join(outDir, BINI_DIR, CSS_MAP_FILE), 'utf8')
     return buildCssIndex(JSON.parse(raw) as Record<string, string[]>)
-  } catch {
-    return null
-  }
+  } catch { return null }
 }
 
 function applyHead(
@@ -274,10 +337,7 @@ function applyHead(
 
     const ensureLink = (rel: string, href: string, extra: Record<string, string> = {}) => {
       const existing = head.querySelector(`link[rel="${rel}"]`)
-      if (existing) {
-        existing.setAttribute('href', href)
-        return
-      }
+      if (existing) { existing.setAttribute('href', href); return }
       const attrs = [
         `rel="${escapeAttr(rel)}"`,
         `href="${escapeAttr(href)}"`,
@@ -327,15 +387,9 @@ function applyHead(
         const entry = typeof image === 'string' ? { url: image } : (image as Record<string, unknown>)
         if (!str(entry.url)) continue
         head.insertAdjacentHTML('beforeend', `<meta property="og:image" content="${escapeAttr(str(entry.url)!)}" />`)
-        if (entry.width != null) {
-          head.insertAdjacentHTML('beforeend', `<meta property="og:image:width" content="${escapeAttr(String(entry.width))}" />`)
-        }
-        if (entry.height != null) {
-          head.insertAdjacentHTML('beforeend', `<meta property="og:image:height" content="${escapeAttr(String(entry.height))}" />`)
-        }
-        if (str(entry.alt)) {
-          head.insertAdjacentHTML('beforeend', `<meta property="og:image:alt" content="${escapeAttr(str(entry.alt)!)}" />`)
-        }
+        if (entry.width != null) head.insertAdjacentHTML('beforeend', `<meta property="og:image:width" content="${escapeAttr(String(entry.width))}" />`)
+        if (entry.height != null) head.insertAdjacentHTML('beforeend', `<meta property="og:image:height" content="${escapeAttr(String(entry.height))}" />`)
+        if (str(entry.alt)) head.insertAdjacentHTML('beforeend', `<meta property="og:image:alt" content="${escapeAttr(str(entry.alt)!)}" />`)
       }
     }
 
@@ -357,22 +411,16 @@ function applyHead(
   if (documentConfig) {
     const htmlEl = doc.querySelector('html')
     if (htmlEl && documentConfig.html) {
-      for (const [k, v] of Object.entries(documentConfig.html)) {
-        if (typeof v === 'string') htmlEl.setAttribute(k, v)
-      }
+      for (const [k, v] of Object.entries(documentConfig.html)) if (typeof v === 'string') htmlEl.setAttribute(k, v)
     }
     const bodyEl = doc.querySelector('body')
     if (bodyEl && documentConfig.body) {
-      for (const [k, v] of Object.entries(documentConfig.body)) {
-        if (typeof v === 'string') bodyEl.setAttribute(k, v)
-      }
+      for (const [k, v] of Object.entries(documentConfig.body)) if (typeof v === 'string') bodyEl.setAttribute(k, v)
     }
   }
 
   if (head && cssUrls.length > 0) {
-    const present = new Set(
-      head.querySelectorAll('link[rel="stylesheet"]').map((l) => (l.getAttribute('href') ?? '').replace(/^\/+/, '')),
-    )
+    const present = new Set(head.querySelectorAll('link[rel="stylesheet"]').map((l) => (l.getAttribute('href') ?? '').replace(/^\/+/, '')))
     for (const url of cssUrls) {
       const clean = url.replace(/^\/+/, '')
       if (present.has(clean)) continue
@@ -417,30 +465,20 @@ function hoistHeadTags(html: string, doc: ReturnType<typeof parse>): string {
   if (!head) return html
 
   const collected: any[] = []
-  for (const tag of HOISTABLE_TAGS) {
-    collected.push(...rendered.querySelectorAll(tag))
-  }
-  const scripts = rendered
-    .querySelectorAll('script')
-    .filter((s: any) => s.getAttribute('type') === HOISTABLE_SCRIPT_TYPE)
-  collected.push(...scripts)
+  for (const tag of HOISTABLE_TAGS) collected.push(...rendered.querySelectorAll(tag))
+  collected.push(...rendered.querySelectorAll('script').filter((s: any) => s.getAttribute('type') === HOISTABLE_SCRIPT_TYPE))
 
   const seen = new Map<string, any>()
   for (const el of collected) {
     const key = hoistKey(el)
     const prev = seen.get(key)
-    if (prev && prev !== el) {
-      prev.remove()
-    }
+    if (prev && prev !== el) prev.remove()
     seen.set(key, el)
   }
 
   for (const [key, el] of seen) {
-    const existingInHead = head
-      .querySelectorAll('title, meta, link')
-      .find((h: any) => hoistKey(h) === key)
+    const existingInHead = head.querySelectorAll('title, meta, link').find((h: any) => hoistKey(h) === key)
     if (existingInHead) existingInHead.remove()
-
     const outer = el.outerHTML
     el.remove()
     head.insertAdjacentHTML('beforeend', outer)
@@ -449,17 +487,14 @@ function hoistHeadTags(html: string, doc: ReturnType<typeof parse>): string {
   return rendered.toString()
 }
 
-function extractInternalLinks(html: string): string[] {
+function extractInternalLinks(html: string, base: string = '/'): string[] {
   let root: ReturnType<typeof parse>
-  try {
-    root = parse(html, { comment: true })
-  } catch {
-    return []
-  }
+  try { root = parse(html, { comment: true }) } catch { return [] }
 
   const baseHref = root.querySelector('base')?.getAttribute('href') ?? '/'
   const links: string[] = []
   const seen = new Set<string>()
+  const routerBase = base === '/' ? '' : base.replace(/\/$/, '')
 
   for (const a of root.querySelectorAll('a[href]')) {
     const href = (a.getAttribute('href') ?? '').trim()
@@ -469,27 +504,24 @@ function extractInternalLinks(html: string): string[] {
 
     let resolved = href
     if (!resolved.startsWith('/')) {
-      const base = baseHref.endsWith('/') ? baseHref : baseHref + '/'
-      resolved = base + resolved
+      const b = baseHref.endsWith('/') ? baseHref : baseHref + '/'
+      resolved = b + resolved
     }
     resolved = resolvePathSegments(resolved.split('#')[0].split('?')[0])
     if (!resolved.startsWith('/')) continue
 
-    if (
-      resolved.startsWith('/assets/') ||
-      resolved.startsWith('/_next/') ||
-      resolved.startsWith('/static/') ||
-      /\.(png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|woff2?|ttf|eot|mp4|webm|mp3|wav|pdf|xml|txt|json)$/i.test(resolved)
-    ) {
-      continue
+    if (routerBase) {
+      if (resolved === routerBase || resolved.startsWith(routerBase + '/')) {
+        resolved = resolved.slice(routerBase.length) || '/'
+      } else {
+        continue
+      }
     }
 
+    if (resolved.startsWith('/assets/') || resolved.startsWith('/_next/') || resolved.startsWith('/static/') ||
+        /\.(png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|woff2?|ttf|eot|mp4|webm|mp3|wav|pdf|xml|txt|json)$/i.test(resolved)) continue
     if (resolved.length > 1 && resolved.endsWith('/')) resolved = resolved.slice(0, -1)
-
-    if (!seen.has(resolved)) {
-      seen.add(resolved)
-      links.push(resolved)
-    }
+    if (!seen.has(resolved)) { seen.add(resolved); links.push(resolved) }
   }
   return links
 }
@@ -515,29 +547,14 @@ async function runQueue(
   worker: (item: QueueItem, enqueue: (item: QueueItem) => void) => Promise<void>,
 ): Promise<void> {
   const queue = [...initial]
-
   while (queue.length > 0) {
     const item = queue.shift()!
     await worker(item, (next) => queue.push(next))
   }
 }
 
-async function getRouterApi(): Promise<RouterApi> {
-  const biniRouter = await import('bini-router')
-  return {
-    generateRouteManifest: biniRouter.generateRouteManifest,
-    getMetadataForRoute: biniRouter.getMetadataForRoute,
-    getCssForRoute: biniRouter.getCssForRoute,
-  }
-}
-
 async function exists(file: string): Promise<boolean> {
-  try {
-    await fs.access(file)
-    return true
-  } catch {
-    return false
-  }
+  try { await fs.access(file); return true } catch { return false }
 }
 
 async function loadSsrModule(ssrDir: string, entry: string): Promise<SSRModule> {
@@ -548,36 +565,60 @@ async function loadSsrModule(ssrDir: string, entry: string): Promise<SSRModule> 
       `Run the SSR build first: vite build --ssr src/main.tsx`,
     )
   }
-
   let mod: Record<string, unknown>
   try {
     mod = (await import(`${pathToFileURL(file).href}?t=${Date.now()}`)) as Record<string, unknown>
   } catch (error) {
     throw new Error(`Bini SSG Error: failed to load the SSR bundle ${file}.\n${errorMessage(error)}`)
   }
-
-  if (typeof mod.render !== 'function') {
-    throw new Error('Bini SSG Error: SSR bundle does not export render().')
-  }
+  if (typeof mod.render !== 'function') throw new Error('Bini SSG Error: SSR bundle does not export render().')
   return mod as unknown as SSRModule
 }
 
-export async function prerender(): Promise<PrerenderResult> {
+async function collectStaticParams(
+  manifest: RouteManifest,
+  ssr: SSRModule,
+  log: ReturnType<typeof makeLog>,
+): Promise<string[]> {
+  const urls: string[] = []
+  for (const pattern of manifest.dynamic) {
+    const entry = manifest.metadata[pattern]
+    if (!entry?.staticParams) continue
+    if (readPrerenderOptOut(ssr, pattern)) continue
+    const paramsList = await readStaticParams(ssr, pattern)
+    if (!paramsList) {
+      log.warn(`${pattern}: staticParams() returned no usable entries (or threw).`)
+      continue
+    }
+    for (const params of paramsList) {
+      const url = substituteParams(pattern, params)
+      if (url) urls.push(url)
+      else log.warn(`${pattern}: staticParams() entry ${JSON.stringify(params)} missing or unsafe param.`)
+    }
+  }
+  return urls
+}
+
+export interface PrerenderOptions {
+  base?: string
+}
+
+export async function prerender(options: PrerenderOptions = {}): Promise<PrerenderResult> {
   const started = Date.now()
   const root = process.cwd()
+  const viteVersion = getViteVersion(root)
   const outDir = path.resolve(root, DEFAULT_OUT_DIR)
   const ssrDir = path.join(outDir, BINI_DIR, 'server')
   const appDir = path.resolve(root, APP_DIR)
   const log = makeLog(false)
+  const base = options.base ?? '/'
 
   const templatePath = path.join(outDir, 'index.html')
   let template: string
   try {
     template = await fs.readFile(templatePath, 'utf8')
   } catch {
-    throw new Error(
-      `Bini SSG Error: ${templatePath} not found.\nRun the client build first: vite build`,
-    )
+    throw new Error(`Bini SSG Error: ${templatePath} not found.\nRun the client build first: vite build`)
   }
 
   const shellDoc = parse(template, { comment: true, voidTag: { closingSlash: true } })
@@ -586,45 +627,47 @@ export async function prerender(): Promise<PrerenderResult> {
   rootEl.innerHTML = ROOT_MARKER
   const templateWithMarker = shellDoc.toString()
 
-  const router = await getRouterApi()
-  const manifest = router.generateRouteManifest(appDir)
-  const staticRoutes: string[] = manifest.static ?? []
-  const dynamicPatterns: string[] = manifest.dynamic ?? []
-  const cssIndex = await loadCssIndex(outDir)
-  if (!cssIndex) {
-    log.warn(`No ${BINI_DIR}/${CSS_MAP_FILE} found; route-scoped CSS links will not be injected.`)
+  const biniRouter = (await import('bini-router')) as BiniRouterModule
+
+  const getShellRoutes = biniRouter.getShellRoutes
+  if (typeof getShellRoutes !== 'function') {
+    throw new Error(
+      'Bini SSG Error: bini-router is too old (missing getShellRoutes). ' +
+      'Upgrade bini-router to a version that exports getShellRoutes / clientOnly.',
+    )
   }
 
-  const policies = new Map<string, { mode: PrerenderMode | undefined }>()
-  for (const p of dynamicPatterns) {
-    policies.set(p, { mode: readPrerenderMode(manifest.metadata[p], log.warn) })
-  }
+  const manifest: RouteManifest = biniRouter.generateRouteManifest(appDir)
+  const staticRoutes: string[] = manifest.static ?? []
+  const cssIndex = await loadCssIndex(outDir)
+  if (!cssIndex) log.warn(`No ${BINI_DIR}/${CSS_MAP_FILE} found; route-scoped CSS links will not be injected.`)
 
   const ssr = await loadSsrModule(ssrDir, SSR_ENTRY)
 
+  if (
+    manifest.dynamic.some((p) => manifest.metadata[p]?.staticParams) &&
+    typeof ssr.__staticParams === 'undefined'
+  ) {
+    throw new Error(
+      'Bini SSG Error: SSR bundle does not export __staticParams. ' +
+      'Upgrade bini-router to >=3.1.2 and rebuild.',
+    )
+  }
+
   const failed: Array<{ route: string; error: string }> = []
   const seeds: string[] = []
-
+  const dynamicSeeds = await collectStaticParams(manifest, ssr, log)
   for (const route of staticRoutes) {
-    const mode = readPrerenderMode(manifest.metadata[route], log.warn)
-    if (mode === false) continue
     seeds.push(route)
   }
   if (INCLUDE_ROOT && !seeds.includes('/')) seeds.unshift('/')
 
-  const skipped = new Set<string>()
-  for (const pattern of dynamicPatterns) {
-    const { mode } = policies.get(pattern)!
-    if (mode === false) skipped.add(pattern)
-  }
-
-  const uniqueSeeds = [...new Set(seeds)]
+  const staticParamSet = new Set(dynamicSeeds)
+  const uniqueSeeds = [...new Set([...dynamicSeeds, ...seeds])]
   if (uniqueSeeds.length === 0) {
     log.warn('No routes to prerender.')
     return { rendered: [], failed, elapsedMs: Date.now() - started }
   }
-
-  log.step('Pre-rendering routes')
 
   const visited = new Set<string>()
   const queued = new Set<string>(uniqueSeeds)
@@ -632,36 +675,32 @@ export async function prerender(): Promise<PrerenderResult> {
 
   let html404 = null as string | null
 
-  const buildPage = (route: string, appHtml: string, shell: boolean): string => {
+  const buildPage = (route: string, appHtml: string, shell: boolean, noMeta = false): string => {
     let meta: RouteManifestEntry | null = null
     let cssUrls: string[] = []
-    try {
-      meta = router.getMetadataForRoute(manifest, route)
-      const sources = router.getCssForRoute(manifest, route) ?? []
-      if (cssIndex && sources.length > 0) {
-        const urls = new Set<string>()
-        for (const source of sources) for (const url of resolveHashedCss(cssIndex, source)) urls.add(url)
-        cssUrls = [...urls]
-      }
-    } catch {
-      // best-effort enrichments
+    if (!noMeta) {
+      try {
+        meta = biniRouter.getMetadataForRoute(manifest, route)
+        const sources = biniRouter.getCssForRoute(manifest, route) ?? []
+        if (cssIndex && sources.length > 0) {
+          const urls = new Set<string>()
+          for (const source of sources) for (const url of resolveHashedCss(cssIndex, source)) urls.add(url)
+          cssUrls = [...urls]
+        }
+      } catch { /* best-effort enrichments */ }
     }
 
     const doc = parse(templateWithMarker, { comment: true, voidTag: { closingSlash: true } })
-
     applyHead(doc, meta, cssUrls, shell)
-
     const hoisted = hoistHeadTags(appHtml, doc)
-
     let result = doc.toString().replace(ROOT_MARKER, () => hoisted)
 
     const documentHeadHtml = meta?.document?.head && meta.document.head.length > 0
       ? headTreeToHtml(meta.document.head as HeadNode[])
       : ''
     if (documentHeadHtml) {
-      result = result.replace(/<\/head>/i, `${documentHeadHtml}</head>`)
+      result = result.replace(/<\/head>/i, () => `${documentHeadHtml}</head>`)
     }
-
     return result
   }
 
@@ -673,25 +712,41 @@ export async function prerender(): Promise<PrerenderResult> {
     return file
   }
 
+  const writeShell = async (route: string): Promise<void> => {
+    const html = buildPage(route, '', true)
+    const file = await writePage(route, html)
+    rendered.push({ route: `${route} (shell)`, file })
+  }
+
   await runQueue(
     uniqueSeeds.map((route) => ({ route, depth: 0 })),
     async ({ route, depth }, enqueue) => {
       if (visited.has(route)) return
       visited.add(route)
 
+      const meta = biniRouter.getMetadataForRoute(manifest, route)
+      const fromStaticParams = staticParamSet.has(route)
+
+      const matchedPattern = findMatchedPattern(manifest, route, biniRouter.matchRoute)
+      const optOut = matchedPattern ? readPrerenderOptOut(ssr, matchedPattern) : false
+
+      if (optOut || (meta?.clientOnly && !fromStaticParams)) {
+        try {
+          await writeShell(route)
+        } catch (error) {
+          failed.push({ route, error: errorMessage(error) })
+          log.fail(route, errorMessage(error))
+        }
+        return
+      }
+
       let appHtml = ''
-      let shell = false
       try {
         const result = await ssr.render(route)
-        if (typeof result !== 'string') {
-          throw new Error(`render() returned ${typeof result}, expected a string`)
-        }
-        if (result.trim() === '') {
-          throw new Error('render() returned an empty string')
-        }
+        if (typeof result !== 'string') throw new Error(`render() returned ${typeof result}, expected a string`)
+        if (result.trim() === '') throw new Error('render() returned an empty string')
         appHtml = result
       } catch (error) {
-        shell = true
         const msg = errorMessage(error)
         failed.push({ route, error: `render() failed: ${msg}` })
         log.fail(route, `render() failed: ${msg}`)
@@ -699,7 +754,7 @@ export async function prerender(): Promise<PrerenderResult> {
       }
 
       try {
-        const html = buildPage(route, appHtml, shell)
+        const html = buildPage(route, appHtml, false)
         if (route === '/404') html404 = html
         const file = await writePage(route, html)
         rendered.push({ route, file })
@@ -709,14 +764,8 @@ export async function prerender(): Promise<PrerenderResult> {
         return
       }
 
-      if (!shell && depth < CRAWL_DEPTH) {
-        for (const link of extractInternalLinks(appHtml)) {
-          const linkPolicy = readPrerenderMode(
-            router.getMetadataForRoute(manifest, link) ?? undefined,
-            () => {},
-          )
-          if (linkPolicy === false) continue
-
+      if (depth < CRAWL_DEPTH) {
+        for (const link of extractInternalLinks(appHtml, base)) {
           if (!visited.has(link) && !queued.has(link)) {
             queued.add(link)
             enqueue({ route: link, depth: depth + 1 })
@@ -726,29 +775,46 @@ export async function prerender(): Promise<PrerenderResult> {
     },
   )
 
-  for (const pattern of dynamicPatterns) {
-    if (skipped.has(pattern)) continue
+  for (const pattern of manifest.dynamic) {
+    const entry = manifest.metadata[pattern]
+    if (!entry) continue
+    if (entry.staticParams) continue
+    const matched = [...visited].some((v) =>
+      biniRouter.matchRoute(pattern, v, {
+        enforceNonEmptyCatchAll: entry.catchallKind === 'required',
+        catchallParamName: entry.catchallParamName,
+      }) !== null,
+    )
+    if (!matched) {
+      log.warn(
+        `${pattern} has no staticParams() and no page links to it. ` +
+        `Only a CSR shell will be written for this route. ` +
+        `Add staticParams() to ${path.relative(root, entry.filePath)} to prerender specific URLs.`,
+      )
+    }
+  }
 
-    const wasRendered = [...visited].some((route) => routeMatchesPattern(route, pattern))
-    if (wasRendered) continue
+  const shellRoutes: ShellRoute[] = getShellRoutes(manifest)
+  for (const shell of shellRoutes) {
+    const logical = shell.routePath.includes(':') || shell.routePath.includes('*')
+      ? (shell.dir.split('/').filter((p) => !p.startsWith('[')).length === 0
+          ? '/'
+          : '/' + shell.dir.split('/').filter((p) => !p.startsWith('[')).join('/'))
+      : shell.routePath
 
-    const base = shellBaseForPattern(pattern)
-    if (base === null) continue
-
-    if (base.includes(':') || base.includes('[')) continue
-
-    if (visited.has(base)) continue
-
-    if (visited.has(`__shell__:${base}`)) continue
-    visited.add(`__shell__:${base}`)
-
+    if (visited.has(logical) || visited.has(`__shell__:${logical}`)) continue
+    visited.add(`__shell__:${logical}`)
     try {
-      const html = buildPage(base, '', true)
-      const file = await writePage(base, html)
-      rendered.push({ route: `${base} (shell)`, file })
+      const outRel = shell.dir || logical.replace(/^\//, '')
+      const file = path.join(outDir, outRel, 'index.html')
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      const html = buildPage(shell.routePath, '', true)
+      const out = MINIFY ? await minifyHtml(html) : html
+      await fs.writeFile(file, out)
+      rendered.push({ route: `${shell.routePath} (shell)`, file })
     } catch (error) {
-      failed.push({ route: `${pattern} (shell)`, error: errorMessage(error) })
-      log.fail(`${pattern} (shell)`, errorMessage(error))
+      failed.push({ route: `${shell.routePath} (shell)`, error: errorMessage(error) })
+      log.fail(`${shell.routePath} (shell)`, errorMessage(error))
     }
   }
 
@@ -761,18 +827,15 @@ export async function prerender(): Promise<PrerenderResult> {
         const result = await ssr.render(NOT_FOUND_PROBE)
         if (typeof result !== 'string') throw new Error(`render() returned ${typeof result}, expected a string`)
         probe = result
-      } catch {
-        shell = true
-      }
+      } catch { shell = true }
       try {
-        html = buildPage(NOT_FOUND_PROBE, probe, shell)
+        html = buildPage(NOT_FOUND_PROBE, probe, shell, /* noMeta */ true)
       } catch (error) {
         failed.push({ route: '404.html', error: errorMessage(error) })
         log.fail('404.html', errorMessage(error))
         html = null
       }
     }
-
     if (html !== null) {
       try {
         await fs.writeFile(path.join(outDir, '404.html'), MINIFY ? await minifyHtml(html) : html)
@@ -785,8 +848,6 @@ export async function prerender(): Promise<PrerenderResult> {
   }
 
   rendered.sort((a, b) => a.route.localeCompare(b.route))
-  const width = Math.min(rendered.reduce((m, r) => Math.max(m, r.route.length), 10) + 2, 40)
-  for (const { route, file } of rendered) log.ok(route, path.relative(root, file), width)
 
   const elapsedMs = Date.now() - started
 
@@ -794,77 +855,141 @@ export async function prerender(): Promise<PrerenderResult> {
     log.blank()
     console.error(`${colors.red}${colors.bold}FAILED${colors.reset} ${failed.length} route(s) could not be prerendered:`)
     for (const f of failed) console.error(`  ${colors.red}✗${colors.reset} ${f.route}\n    ${f.error}`)
-    if (FAIL_ON_ERROR) {
-      throw new Error(`Bini SSG: ${failed.length} route(s) failed to prerender (${failed.map((f) => f.route).join(', ')})`)
-    }
+    if (FAIL_ON_ERROR) throw new Error(`Bini SSG: ${failed.length} route(s) failed to prerender (${failed.map((f) => f.route).join(', ')})`)
   }
 
   if (CLEANUP_SSR && failed.length === 0) {
     await fs.rm(path.join(outDir, BINI_DIR), { recursive: true, force: true }).catch(() => {})
   }
 
+  console.log(`${colors.cyan}vite v${viteVersion}${colors.reset} ${colors.green}pre-rendering routes for production...${colors.reset}`)
+  console.log('computing gzip size...')
+
+  const rows: Array<{ rel: string; raw: number; gzip: number }> = []
+  for (const { file } of rendered) {
+    const rel = toPosix(path.relative(root, file))
+    try {
+      const { raw, gzip } = await fileSizes(file)
+      rows.push({ rel, raw, gzip })
+    } catch {
+      rows.push({ rel, raw: 0, gzip: 0 })
+    }
+  }
+
+  const pathWidth = rows.reduce((m, e) => Math.max(m, e.rel.length), 0)
+  const sizeWidth = rows.reduce((m, e) => Math.max(m, formatBytes(e.raw).length), 0)
+  const gzipWidth = rows.reduce((m, e) => Math.max(m, formatBytes(e.gzip).length), 0)
+
+  for (const e of rows) {
+    const dir = e.rel.includes('/') ? e.rel.slice(0, e.rel.lastIndexOf('/') + 1) : ''
+    const name = e.rel.slice(dir.length)
+    const sizeText = formatBytes(e.raw).padStart(sizeWidth)
+    const gzipText = formatBytes(e.gzip).padStart(gzipWidth)
+    console.log(
+      `${colors.gray}${dir}${colors.reset}` +
+      `${colors.cyan}${name}${colors.reset}` +
+      ' '.repeat(Math.max(1, pathWidth - e.rel.length + 2)) +
+      `${colors.dim}${sizeText} │ gzip: ${gzipText}${colors.reset}`,
+    )
+  }
   log.blank()
-  log.success(`${colors.green}${colors.bold}Pre-rendered ${rendered.length} routes${colors.reset}`)
-  log.detail(`Completed in ${colors.cyan}${(elapsedMs / 1000).toFixed(2)}s${colors.reset}`)
-  log.blank()
-  log.info(`Output directory: ${colors.cyan}${outDir}${colors.reset}`)
-  log.blank()
+  console.log(`${colors.green}✓ built in ${elapsedMs}ms${colors.reset}`)
 
   return { rendered: rendered.map((r) => r.route), failed, elapsedMs }
 }
 
-export function biniSSG(): Plugin {
+export function biniSSG(): Plugin[] {
   let root = process.cwd()
   let outDir = path.resolve(root, DEFAULT_OUT_DIR)
   let ssrDir = path.join(outDir, BINI_DIR, 'server')
-  let config: ResolvedConfig
-  let isSsrBuild = false
-  let buildFailed = false
+  let routerBasename = '/'
 
   const resolvePaths = (userConfig: UserConfig): void => {
     root = userConfig.root ? path.resolve(userConfig.root) : process.cwd()
-    const configured = path.resolve(root, userConfig.build?.outDir ?? DEFAULT_OUT_DIR)
-    const posix = toPosix(configured)
-    const marker = `/${BINI_DIR}/server`
-    const at = posix.indexOf(marker)
-    outDir = at >= 0 ? configured.slice(0, at) : configured
+    outDir = path.resolve(root, userConfig.build?.outDir ?? DEFAULT_OUT_DIR)
     ssrDir = path.join(outDir, BINI_DIR, 'server')
   }
 
-  return {
+  const main: Plugin = {
     name: PLUGIN_NAME,
     apply: 'build',
 
-    config(userConfig: UserConfig) {
+    async config(userConfig: UserConfig) {
       resolvePaths(userConfig)
-      const ssr = Boolean(userConfig.build?.ssr)
-      if (!ssr) return
 
-      return {
-        build: {
-          outDir: ssrDir,
-          emptyOutDir: false,
-          copyPublicDir: false,
-          ssrEmitAssets: false,
-          rollupOptions: {
-            output: {
-              format: 'es',
-              entryFileNames: '[name].js',
-              chunkFileNames: 'chunks/[name]-[hash].js',
+      const result: UserConfig = {
+        environments: {
+          [SSR_ENVIRONMENT]: {
+            consumer: 'server',
+            build: {
+              ssr: true,
+              outDir: ssrDir,
+              emptyOutDir: false,
+              copyPublicDir: false,
+              ssrEmitAssets: false,
+              minify: false,
+              rolldownOptions: {
+                input: { main: VIRTUAL_SSR_ENTRY },
+                output: {
+                  format: 'es',
+                  entryFileNames: '[name].js',
+                  chunkFileNames: 'chunks/[name]-[hash].js',
+                },
+              },
             },
           },
-        },
+        } as UserConfig['environments'],
       }
+
+      const biniRouter = (await import('bini-router')) as BiniRouterModule
+      const existing = userConfig.builder?.buildApp as ((b: any) => Promise<void>) & { __bini?: boolean } | undefined
+      if (!existing) result.builder = { buildApp: biniRouter.createBiniBuildApp() as any }
+      return result
     },
 
-    configResolved(resolved: ResolvedConfig) {
-      config = resolved
-      isSsrBuild = Boolean(resolved.build.ssr)
+    async configResolved(config) {
+      try {
+        const biniRouter = (await import('bini-router')) as BiniRouterModule
+        routerBasename = biniRouter.deriveBase
+          ? biniRouter.deriveBase(config.base || '/', 'build').routerBasename
+          : '/'
+      } catch {
+        routerBasename = '/'
+      }
+
+      const builderOpts = (config as unknown as { builder?: { buildApp?: (b: any) => Promise<void> } }).builder
+      const original = builderOpts?.buildApp
+      if (!builderOpts || !original || (original as any).__bini_ssg) return
+
+      const hasInput = (env: any): boolean => {
+        const b = env?.config?.build as { rolldownOptions?: { input?: unknown }; rollupOptions?: { input?: unknown } } | undefined
+        return Boolean((b?.rolldownOptions ?? b?.rollupOptions)?.input)
+      }
+
+      const wrapped = async (builder: any): Promise<void> => {
+        if ((original as any).__bini) {
+          const envs = builder.environments as Record<string, any>
+          if (envs.client) await builder.build(envs.client)
+          const ordered = ['api', SSR_ENVIRONMENT]
+          for (const name of ordered) {
+            if (envs[name] && hasInput(envs[name])) await builder.build(envs[name])
+          }
+          for (const [name, env] of Object.entries(envs)) {
+            if (name === 'client' || ordered.includes(name)) continue
+            if (hasInput(env)) await builder.build(env)
+          }
+        } else {
+          await original(builder)
+        }
+        await prerender({ base: routerBasename })
+      }
+      ;(wrapped as any).__bini_ssg = true
+      ;(wrapped as any).__bini = (original as any).__bini
+      builderOpts.buildApp = wrapped
     },
 
     generateBundle(_outputOptions, bundle) {
-      if (isSsrBuild) return
-
+      if (this.environment?.name !== 'client') return
       const map: Record<string, string[]> = {}
       for (const output of Object.values(bundle)) {
         if (output.type !== 'chunk') continue
@@ -875,23 +1000,11 @@ export function biniSSG(): Plugin {
           map[key] = [...new Set([...(map[key] ?? []), ...imported])]
         }
       }
-
-      this.emitFile({
-        type: 'asset',
-        fileName: `${BINI_DIR}/${CSS_MAP_FILE}`,
-        source: JSON.stringify(map),
-      })
-    },
-
-    buildEnd(error) {
-      if (error) buildFailed = true
-    },
-
-    async closeBundle() {
-      if (!isSsrBuild || buildFailed) return
-      await prerender()
+      this.emitFile({ type: 'asset', fileName: `${BINI_DIR}/${CSS_MAP_FILE}`, source: JSON.stringify(map) })
     },
   }
+
+  return [main]
 }
 
 export default biniSSG

@@ -1,4 +1,12 @@
 allowBuilds:
   esbuild: true
+
+overrides:
+  vite: 8.3.4
+  rolldown: 1.2.15
+  "@types/node": 22.20.5
+
+dedupePeerDependents: true
+
 minimumReleaseAgeExclude:
-  - bini-router@2.0.2 || 2.0.3 || 2.0.4 || 2.0.5 || 2.1.0 || 2.1.1 || 2.1.2 || 2.2.0
+  - bini-router@2.2.2

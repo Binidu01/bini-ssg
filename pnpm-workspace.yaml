@@ -9,4 +9,4 @@ overrides:
 dedupePeerDependents: true
 
 minimumReleaseAgeExclude:
-  - bini-router@2.2.2
+  - bini-router@2.2.2 || 3.0.0
